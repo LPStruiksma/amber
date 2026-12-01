@@ -1,0 +1,2 @@
+# Integration status
+Bootstrap: M1 pending. F01 blocked on exact installed scripts and sanitized environment information. QA may design synthetic fixture matrix independently. No production code imported or tested. INT must review public-source privacy before import. Next gate: baseline manifest with SHA256, CLI and dependencies, safety audit, regression matrix. Do not assume previous assistant-generated files match installed versions.
