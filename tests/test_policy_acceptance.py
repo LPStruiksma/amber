@@ -10,7 +10,7 @@ import hashlib
 import json
 import unittest
 
-from amber.policy import ConfigError, resolve_policy, assert_current, meets_savings
+from amber.policy import ConfigError, EffectivePolicy, resolve_policy, assert_current, meets_savings
 
 
 class PolicyAcceptance(unittest.TestCase):
@@ -231,6 +231,16 @@ class PolicyAcceptance(unittest.TestCase):
                                    "resource_limits": {"video_no_sample": True}})
         self.assertTrue(p.resource_limits["video_no_sample"])
         self.assertFalse(p.replacement_authorized)
+
+
+    def test_direct_construction_cannot_bypass_resolver(self):
+        # CORE 004 explicitly announced resolver-only construction. This is
+        # an accidental API misuse guard, not a hostile Python sandbox test.
+        data = json.loads(resolve_policy().canonical_json())
+        data["replacement_authorized"] = True
+        data["thresholds"]["photo_min_bytes"] = 1
+        with self.assertRaises((ConfigError, TypeError)):
+            EffectivePolicy(**data)
 
 
 if __name__ == "__main__":
