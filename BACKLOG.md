@@ -2,8 +2,8 @@
 All pending unless status says otherwise. Dependencies: F01 and F11a first; F02 freezes interfaces; F03/F04/F07/F08 precede destructive processing; F05 precedes F06; F11b gates M1. Photo/video/service can develop against frozen interfaces, with integration before M4 acceptance.
 
 ## M1
-- [ ] F01 Acquire and audit exact production scripts
-- [ ] F02 Shared engine interfaces
+- [x] F01 Acquire and audit exact production scripts
+- [x] F02 Shared engine interfaces (non-destructive freeze; F08/C03 remain blocked)
 - [ ] F03 Central configuration
 - [ ] F04 Versioned ledger and migration
 - [ ] F05 Content fingerprints
@@ -12,7 +12,7 @@ All pending unless status says otherwise. Dependencies: F01 and F11a first; F02 
 - [ ] F08 Transactional replacement and recovery
 - [ ] F09 Retry management
 - [ ] F10 Protection registry
-- [ ] F11 Automated tests (a baseline fixtures; b regression/fault injection)
+- [ ] F11 Automated tests (a baseline fixtures complete; b regression/fault injection pending)
 - [ ] F12 Diagnostics
 ## M2
 - [ ] P01 Lossless JPEG
