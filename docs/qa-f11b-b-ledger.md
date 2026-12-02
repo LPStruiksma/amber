@@ -35,3 +35,35 @@ Seven migration methods **not executed**, no implementation import attempted, ze
 Before INT accepts F04, extend the suite using the concrete API to compare all ten source rows field-by-field, including exact raw outcome/timestamp/null, marker and independent source provenance; verify no verified content hash/edge/native savings inferred from any legacy observation; verify accounting row counts and idempotent source keys (same database with alternate ID or alias, distinct source same path), empty imports, malformed/null/negative/type-invalid fields quarantined without loss, unsupported source version/table/type/constraints and unknown/corrupt target schema. Test returned row ownership and immutability of persisted state. Verify dry-run actual read-only behavior, including target bytes when no active writer, not only logical summary. Test consistent committed WAL snapshot (do not copy raw live DB), uncommitted rows excluded, no source changes or legacy migrations invoked, and explicit source-identity reconciliation after change. Confirm target integrity and foreign-key checks. Test faults with preexisting imported history and post-commit acknowledgement/replay where supported, as well as schema setup interruption, ENOSPC and concurrent target writers as appropriate. Do not equate SQLite rollback after os._exit with physical power-loss durability. Schema activation, migration/legacy writer fencing, generation identity, actual coordinator commits, path moves, native committed transaction replay and safe device migration are future F07/F05/F06/F08 integration gates. This draft does not validate them.
 
 Run both CORE and QA suites against exact pinned CORE head plus exact QA test blob, with independently recorded hashes, interpreter/SQLite versions, commands, results and explicit skipped cases. No implementation change by QA; keep draft until run and interface mapping complete. No new eligibility or destructive operation authorized. F08/C03 still blocked. No baseline optimizer runtime rerun, CI or Android tests. Rollback: revert these two QA-only files; no runtime or migration effects.
+
+## QA 007 — independent exact-head execution (2026-12-02)
+
+CORE #16 pinned head `302802610c4bb8f708492ce55db7508083b38b85`. QA #15 original head `16a8040855a051c626947f675eccea2320607cf3`. Direct Git clone failed DNS; retrieved pinned UTF-8 files through GitHub connector, transcribed into an isolated local test tree and verified using git hash-object. Exact executed blobs:
+
+| File | Git blob SHA-1 |
+|---|---|
+| src/amber/ledger.py | 684292cf4dc5cdc8588f3dde1403562d8cf866fc |
+| tests/test_ledger.py | 74c6c43cbcf7bab0cc9701ac16553629964d344d |
+| original tests/test_ledger_acceptance.py | 262bd3e56e4b7174d63a0bbed313fd97cbec7414 |
+| expanded tests/test_ledger_acceptance.py | d61ad8a050ea567fe35219b16fc5a7e815175a41 |
+
+Python 3.13.5, SQLite 3.46.1, Linux 6.18.64 x86_64. Executed `PYTHONPATH=src python -m unittest discover -s tests -p 'test_ledger*.py' -v`.
+- CORE suite alone: 8/8 pass in 0.116s.
+- Original combined suite: 17/17 pass in 0.838s (8 CORE, 9 QA).
+- Expanded combined suite: 22 methods in 1.001s, **21 pass, 1 failure, 0 errors/skips** (8/8 CORE, 13/14 QA). Expanded executed QA blob matches published commit b91ae5c3b7e9594dae5af706cfa28444e9125cce. No implementation edits. Some ResourceWarning messages for unclosed SQLite connections appeared in combined runs; likely test connection lifecycle (CORE tests use connection context manager without explicit close). Not independently attributed; report as test hygiene issue, not a proven production leak.
+
+Passed independent checks include exact ten-row preservation and historical 1,600,000-byte savings separate from zero native commits, target byte identity on dry-run, replay and detached read copies, empty source imports, four invalid rows quarantined (including two NULL keys and a blob), WAL committed/uncommitted separation with main/WAL hashes unchanged, source preservation, unknown version/schema/corrupt source, exception rollback across three boundaries, and actual subprocess os._exit(73) before commit with successful reopen/retry.
+
+### Blocking finding — L02/L06 logical target corruption
+
+Strict regression `test_logical_target_corruption_rejected_on_open` failed: LedgerError not raised. The staging DB schema, row count and SQLite integrity check remain valid when an independent SQLite connection modifies only reported_saved_bytes for both video observations (+100 each), leaving raw_json and migration snapshot digest unchanged. A separate disposable two-row reproduction observed:
+- Before: historical reported savings 1,600,000 bytes; native zero.
+- After valid SQL modification: PRAGMA integrity_check returns ok.
+- Ledger.open accepts database and summary silently reports 1,600,200 bytes.
+- Reimport of the original source detects stored observations differ from snapshot and rejects, but open and summary already accepted inconsistent history.
+
+This is logical consistency corruption, not a claim of malicious tamper resistance or spontaneous disk corruption. Under F02 section 8 and L02, an inconsistent staging ledger should fail closed rather than report inflated savings. Recommend CORE validate stored observations against bound snapshot identity and raw fields/dispositions/savings on open and relevant read/import boundaries, in a consistent read transaction. No reliance on a secret-free hash against deliberate coherent rewriting; controlled staging remains prerequisite. Do not weaken strict test or merge #15 before resolution/explicit INT disposition. No native committed accounting implemented; no actual media modified. QA recommends hold F04 integration pending CORE/INT review and rerun.
+
+### Remaining limitations
+
+WAL test deliberately leaves an uncommitted transaction open on synthetic source to verify snapshot behavior; this is not authorization to migrate with active legacy writers. SHM coordination bytes not compared. No power-loss/ENOSPC/concurrent target writer stress or target activation, actual device, CI or native commit accounting tests; these remain future gates as documented. Strict schema equivalence and local source identity assumptions remain CORE's documented limitations. All data synthetic; no production writes, media or personal databases. C03/F08 remain blocked. Rollback: revert two QA-only files.
