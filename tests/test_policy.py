@@ -1,0 +1,124 @@
+import hashlib
+import json
+import unittest
+from dataclasses import FrozenInstanceError
+
+from amber.policy import ConfigError, assert_current, meets_savings, resolve_policy
+
+
+class PolicyTests(unittest.TestCase):
+    def test_legacy_defaults(self):
+        p = resolve_policy()
+        self.assertEqual(p.operation_mode, "inspect")
+        self.assertFalse(p.replacement_authorized)
+        self.assertEqual(dict(p.thresholds), {
+            "photo_min_bytes": 6_000_000, "video_min_bytes": 20_000_000,
+            "jpeg_saving_bps": 2000, "ai_jpeg_saving_bps": 300,
+            "png_saving_bps": 500, "ai_png_saving_bps": 100,
+            "video_saving_bps": 2500, "video_sample_headroom_bps": 500,
+            "allow_app13": False, "ai_folders": (),
+        })
+        self.assertEqual(p.resource_limits["workers"], 4)
+        s = resolve_policy(config={"selected_profile": "service"})
+        self.assertEqual((s.resource_limits["workers"], s.resource_limits["poll_seconds"],
+                          s.resource_limits["settle_seconds"]), (1, 300, 180))
+        self.assertTrue(s.thresholds["allow_app13"])
+
+    def test_strict_input(self):
+        cases = [[], {"bogus": 1}, {"schema_version": True}, {"schema_version": 2},
+                 {"selected_profile": []}, {"operation_mode": "replace"},
+                 {"thresholds": None}, {"thresholds": {"jpeg_saving_bps": float("nan")}},
+                 {"thresholds": {"jpeg_saving_bps": 2000.0}},
+                 {"thresholds": {"allow_app13": 1}},
+                 {"resource_limits": {"workers": True}}, {"resource_limits": {"workers": 9}},
+                 {"resource_limits": {"video_timeout_seconds": float("inf")}},
+                 {"resource_limits": {"video_limit": -1}},
+                 {"thresholds": {"jpeg_quality": 80}}, {"replacement_authorized": True}]
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ConfigError):
+                resolve_policy(config=value)
+        with self.assertRaises(ConfigError):
+            resolve_policy(config={"resource_limits": {"workers": "4"}},
+                           overrides={"resource_limits": {"workers": 2}})
+
+    def test_deployment_scope_and_caps(self):
+        owner = {"root_allowlist": ["/synthetic"], "exclusions": ["/synthetic/private"],
+                 "allow_preview": True, "maximum_resources": {"workers": 2, "video_limit": 3},
+                 "minimum_thresholds": {"jpeg_saving_bps": 3000}}
+        p = resolve_policy(config={"operation_mode": "preview", "root_allowlist": ["/synthetic/sub"],
+                                  "exclusions": ["/synthetic/sub/cache"]}, deployment=owner)
+        self.assertEqual(p.root_allowlist, ("/synthetic/sub",))
+        self.assertEqual(p.exclusions, ("/synthetic/private", "/synthetic/sub/cache"))
+        self.assertEqual(p.resource_limits["workers"], 2)
+        self.assertEqual(p.resource_limits["video_limit"], 3)
+        self.assertEqual(p.thresholds["jpeg_saving_bps"], 3000)
+        for override in ({"root_allowlist": ["/synthetic2"]}, {"resource_limits": {"workers": 3}},
+                         {"resource_limits": {"video_limit": 0}}, {"thresholds": {"jpeg_saving_bps": 2000}},
+                         {"thresholds": {"allow_app13": True}}, {"operation_mode": "replace"}):
+            with self.subTest(override=override), self.assertRaises(ConfigError):
+                resolve_policy(overrides=override, deployment=owner)
+        with self.assertRaises(ConfigError):
+            resolve_policy(config={"operation_mode": "preview"})
+        with self.assertRaises(ConfigError):
+            resolve_policy(deployment={"allow_preview": "true"})
+
+    def test_video_explicit_override(self):
+        owner = {"minimum_thresholds": {"video_min_bytes": 10_000_000}}
+        self.assertEqual(resolve_policy(deployment=owner).thresholds["video_min_bytes"], 20_000_000)
+        conf = {"thresholds": {"video_min_bytes": 10_000_000}}
+        with self.assertRaises(ConfigError):
+            resolve_policy(config=conf)
+        self.assertEqual(resolve_policy(config=conf, deployment=owner).thresholds["video_min_bytes"], 10_000_000)
+        with self.assertRaises(ConfigError):
+            resolve_policy(deployment={"minimum_thresholds": {"photo_min_bytes": 1}})
+
+    def test_paths_and_combinations(self):
+        for path in ("relative", "/", "/synthetic/", "/synthetic/../outside", "//synthetic", "/a//b", "/a\x00b", "/a\\b"):
+            with self.subTest(path=path), self.assertRaises(ConfigError):
+                resolve_policy(config={"root_allowlist": [path]})
+        with self.assertRaises(ConfigError):
+            resolve_policy(config={"thresholds": {"ai_folders": ["/outside"]}, "root_allowlist": ["/synthetic"]})
+        with self.assertRaises(ConfigError):
+            resolve_policy(config={"selected_profile": "service", "resource_limits": {"poll_seconds": 10}})
+        with self.assertRaises(ConfigError):
+            resolve_policy(config={"thresholds": {"video_saving_bps": 9500}})
+
+    def test_immutable_canonical_and_stale(self):
+        config = {"root_allowlist": ["/synthetic/b", "/synthetic/a", "/synthetic/a"],
+                  "resource_limits": {"workers": 2}}
+        p = resolve_policy(config=config)
+        q = resolve_policy(config={"resource_limits": {"workers": 2},
+                                   "root_allowlist": ["/synthetic/a", "/synthetic/b"]})
+        self.assertEqual(p.policy_id, q.policy_id)
+        self.assertEqual(p.policy_id, hashlib.sha256(p.canonical_json().encode()).hexdigest())
+        self.assertFalse(json.loads(p.canonical_json())["replacement_authorized"])
+        config["resource_limits"]["workers"] = 8
+        config["root_allowlist"].append("/outside")
+        self.assertEqual(p.policy_id, q.policy_id)
+        with self.assertRaises(FrozenInstanceError):
+            p.operation_mode = "replace"
+        with self.assertRaises(TypeError):
+            p.thresholds["photo_min_bytes"] = 1
+        with self.assertRaises(TypeError):
+            p.deployment_limits["minimum_thresholds"]["photo_min_bytes"] = 1
+        assert_current(p, q)
+        with self.assertRaises(ConfigError):
+            assert_current(p, resolve_policy(config=config))
+        with self.assertRaises(ConfigError):
+            assert_current(p, resolve_policy(config={"root_allowlist": list(p.root_allowlist),
+                                                   "resource_limits": {"workers": 2}}, deployment={}))
+
+    def test_exact_savings(self):
+        self.assertTrue(meets_savings(100, 80, 2000))
+        self.assertFalse(meets_savings(100, 81, 2000))
+        self.assertFalse(meets_savings(100, 100, 0))
+        self.assertFalse(meets_savings(100, 101, 0))
+        self.assertTrue(meets_savings(2**63 - 1, 2**63 - 2, 0))
+        self.assertFalse(meets_savings(2**63 - 1, 2**63 - 2, 1))
+        for args in ((0, 1, 0), (1, 0, 0), (1, 1, True), (100, 1, 10000)):
+            with self.subTest(args=args), self.assertRaises(ConfigError):
+                meets_savings(*args)
+
+
+if __name__ == "__main__":
+    unittest.main()
