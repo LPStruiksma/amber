@@ -162,6 +162,55 @@ class LedgerTests(unittest.TestCase):
         self.assertFalse(wal.exists())
         self.assertFalse(Path(str(s.path) + "-shm").exists())
 
+    def test_logical_corruption_rejected_on_open_and_reads(self):
+        s = self.source("video", VIDEO, [
+            ("INSERT INTO completed VALUES(?,?,?,?,?)", ("/synthetic/a", 100, 8, 50, 1))])
+        mutations = (
+            "UPDATE legacy_observation SET reported_saved_bytes=reported_saved_bytes+100",
+            "UPDATE legacy_observation SET raw_json='{}'",
+            "UPDATE legacy_observation SET raw_json=x'00'",
+            "UPDATE legacy_observation SET row_key='[]'",
+            "UPDATE migration_run SET snapshot_sha256=printf('%064d',0)",
+        )
+        for i, sql in enumerate(mutations):
+            path = self.root / ("corrupt-" + str(i) + ".db")
+            with self.subTest(sql=sql), Ledger.create(path) as ledger:
+                ledger.import_legacy([s])
+                db = sqlite3.connect(path)
+                try:
+                    db.execute(sql)
+                    db.commit()
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                finally:
+                    db.close()
+                before = digest(path)
+                for read in (ledger.summary, ledger.legacy_rows,
+                             lambda: ledger.import_legacy([s], dry_run=True),
+                             lambda: ledger.import_legacy([s])):
+                    with self.assertRaises(LedgerError):
+                        read()
+                with self.assertRaises(LedgerError):
+                    Ledger.open(path)
+                self.assertEqual(digest(path), before)
+
+    def test_recomputed_digest_does_not_authorize_false_derived_savings(self):
+        from amber.ledger import _snapshot_digest
+        s = self.source("video", VIDEO, [
+            ("INSERT INTO completed VALUES(?,?,?,?,?)", ("/synthetic/a", 100, 8, 50, 1))])
+        with Ledger.create(self.target) as ledger:
+            ledger.import_legacy([s])
+        db = sqlite3.connect(self.target)
+        try:
+            db.execute("UPDATE legacy_observation SET reported_saved_bytes=999")
+            rows = db.execute("""SELECT table_name,row_key,raw_json,disposition,reason,reported_saved_bytes
+                FROM legacy_observation ORDER BY table_name,row_key""").fetchall()
+            db.execute("UPDATE migration_run SET snapshot_sha256=?", (_snapshot_digest("video", rows),))
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaises(LedgerError):
+            Ledger.open(self.target)
+
     def test_duplicate_batch_and_corrupt_target(self):
         s = self.source("video", VIDEO)
         with Ledger.create(self.target) as ledger:

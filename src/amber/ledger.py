@@ -4,6 +4,7 @@ Caller must supply a controlled staging directory and quiesce legacy writers.
 The SQLite read transaction gives a consistent source snapshot, not writer
 exclusion. Source IDs must be stable across retries; no personal export.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -128,9 +129,52 @@ def _check_target(db):
     finally:
         reference.close()
     _check_integrity(db)
-    if db.execute("""SELECT 1 FROM migration_run m WHERE row_count !=
-        (SELECT count(*) FROM legacy_observation l WHERE l.source_id=m.source_id) LIMIT 1""").fetchone():
-        raise LedgerError("ledger migration count mismatch")
+    # SQLite's physical integrity checks cannot detect a logically valid SQL
+    # edit of a derived accounting field. Validate the complete bound snapshot
+    # in the same transaction used by each caller to consume it.
+    if not db.in_transaction:
+        raise LedgerError("target validation requires a consistent transaction")
+    seen_snapshots = set()
+    for sid, kind, device, inode, digest, version, count in db.execute(
+            "SELECT * FROM migration_run ORDER BY source_id"):
+        if (not _text(sid) or kind not in _LEGACY or
+                not _text(device) or not re.fullmatch(r"0|[1-9][0-9]*", device) or
+                not _text(inode) or not re.fullmatch(r"[1-9][0-9]*", inode) or
+                not _text(digest) or not re.fullmatch(r"[0-9a-f]{64}", digest) or
+                version != SCHEMA_VERSION or not _int(count, 0)):
+            raise LedgerError("invalid migration metadata")
+        rows = db.execute("""SELECT table_name,row_key,raw_json,disposition,reason,reported_saved_bytes
+            FROM legacy_observation WHERE source_id=? ORDER BY table_name,row_key""", (sid,)).fetchall()
+        if len(rows) != count:
+            raise LedgerError("ledger migration count mismatch")
+        try:
+            actual_digest = _snapshot_digest(kind, rows)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise LedgerError("invalid stored snapshot encoding") from exc
+        if actual_digest != digest:
+            raise LedgerError("ledger snapshot digest mismatch")
+        for row in rows:
+            _check_observation(kind, row)
+        key = (kind, digest)
+        if key in seen_snapshots:
+            raise LedgerError("duplicate bound legacy snapshot")
+        seen_snapshots.add(key)
+
+
+@contextmanager
+def _checked_read(db):
+    """Validate and consume one SQLite read snapshot, not two autocommit reads."""
+    if db.in_transaction:
+        raise LedgerError("ledger already in transaction")
+    try:
+        db.execute("BEGIN")
+        _check_target(db)
+        yield
+    except (sqlite3.Error, OSError) as exc:
+        raise LedgerError("ledger read failed") from exc
+    finally:
+        if db.in_transaction:
+            db.rollback()
 
 
 def _check_legacy(db, kind):
@@ -182,6 +226,52 @@ def _classify(table, row):
     return ("historical", None, row[3] if table == "completed" else None) if valid else ("quarantined", "invalid_legacy_values", None)
 
 
+def _snapshot_digest(kind, observations):
+    # Keep the v1 digest format unchanged: rows include raw AND derived fields.
+    return hashlib.sha256(_json([kind, _LEGACY[kind], observations]).encode()).hexdigest()
+
+
+def _decode_raw(value):
+    """Reverse only the tagged SQLite storage classes emitted by _raw."""
+    if type(value) is dict:
+        if set(value) == {"sqlite_blob_hex"} and type(value["sqlite_blob_hex"]) is str:
+            return bytes.fromhex(value["sqlite_blob_hex"])
+        if set(value) == {"sqlite_real"} and type(value["sqlite_real"]) is str:
+            number = float.fromhex(value["sqlite_real"])
+            if not math.isfinite(number):
+                return number
+        raise ValueError("invalid tagged SQLite value")
+    if value is None or type(value) in (str, int, float):
+        return value
+    raise ValueError("invalid SQLite value")
+
+
+def _check_observation(kind, row):
+    """Reject inconsistent raw/derived fields even if a digest was recomputed."""
+    table, key, raw, disposition, reason, saved = row
+    try:
+        columns = _LEGACY[kind][table]
+        names = [c[0] for c in columns]
+        record = json.loads(raw)
+        if type(record) is not dict or set(record) != set(names):
+            raise ValueError("invalid observation fields")
+        values = [_decode_raw(record[name]) for name in names]
+        if _json(dict(zip(names, map(_raw, values)))) != raw:
+            raise ValueError("noncanonical observation")
+        if values[0] is not None:
+            expected_key = _json(["pk", _raw(values[0])])
+        else:
+            parsed = json.loads(key)
+            if (type(parsed) is not list or len(parsed) != 2 or
+                    parsed[0] != "null_rowid" or not _int(parsed[1])):
+                raise ValueError("invalid null primary key")
+            expected_key = _json(parsed)
+        if key != expected_key or (disposition, reason, saved) != _classify(table, values):
+            raise ValueError("inconsistent derived observation")
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise LedgerError("invalid stored legacy observation") from exc
+
+
 def _snapshot(source, target_identity):
     if type(source) is not LegacySource or not _text(source.source_id) or type(source.kind) is not str or source.kind not in _LEGACY:
         raise LedgerError("invalid legacy source descriptor")
@@ -217,7 +307,7 @@ def _snapshot(source, target_identity):
                 disposition, reason, saved = _classify(table, values)
                 observations.append((table, key, raw, disposition, reason, saved))
         observations.sort(key=lambda row: (row[0], row[1]))
-        digest = hashlib.sha256(_json([source.kind, _LEGACY[source.kind], observations]).encode()).hexdigest()
+        digest = _snapshot_digest(source.kind, observations)
         if immutable and any(os.path.lexists(p) for p in sidecars):
             raise LedgerError("WAL sidecar appeared during quiesced read")
         if _identity(path)[1] != identity:
@@ -250,7 +340,8 @@ class Ledger:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
             db.commit()
-            _check_target(db)
+            with _checked_read(db):
+                pass
             return cls(p, db, identity)
         except (sqlite3.Error, OSError, LedgerError) as exc:
             if db is not None:
@@ -264,7 +355,8 @@ class Ledger:
         db = None
         try:
             db = _connect(p, "rw")
-            _check_target(db)
+            with _checked_read(db):
+                pass
             return cls(p, db, identity)
         except (sqlite3.Error, OSError, LedgerError) as exc:
             if db is not None:
@@ -280,17 +372,29 @@ class Ledger:
     def __exit__(self, *exc):
         self.close()
 
+    def _check_identity(self):
+        if _identity(self._path)[1] != self._identity:
+            raise LedgerError("staging ledger identity changed")
+
     def summary(self):
-        rows = self._db.execute("SELECT disposition,reported_saved_bytes FROM legacy_observation").fetchall()
-        return {"sources": self._db.execute("SELECT count(*) FROM migration_run").fetchone()[0],
-                "legacy_rows": len(rows), "quarantined": sum(d == "quarantined" for d, _ in rows),
-                "legacy_reported_saved_bytes": sum(v for _, v in rows if v is not None),
-                "native_committed_count": 0, "native_committed_saved_bytes": 0}
+        self._check_identity()
+        with _checked_read(self._db):
+            rows = self._db.execute("SELECT disposition,reported_saved_bytes FROM legacy_observation").fetchall()
+            result = {"sources": self._db.execute("SELECT count(*) FROM migration_run").fetchone()[0],
+                      "legacy_rows": len(rows), "quarantined": sum(d == "quarantined" for d, _ in rows),
+                      "legacy_reported_saved_bytes": sum(v for _, v in rows if v is not None),
+                      "native_committed_count": 0, "native_committed_saved_bytes": 0}
+            self._check_identity()
+            return result
 
     def legacy_rows(self):
         """Detached local-only dict copies, including raw values; never export."""
-        cur = self._db.execute("SELECT * FROM legacy_observation ORDER BY source_id,table_name,row_key")
-        return tuple(dict(zip((d[0] for d in cur.description), row)) for row in cur)
+        self._check_identity()
+        with _checked_read(self._db):
+            cur = self._db.execute("SELECT * FROM legacy_observation ORDER BY source_id,table_name,row_key")
+            rows = tuple(dict(zip((d[0] for d in cur.description), row)) for row in cur)
+            self._check_identity()
+            return rows
 
     def import_legacy(self, sources, *, dry_run=False, fault=None):
         """Atomic batch import to this staging DB; dry-run performs no target writes.
@@ -343,8 +447,8 @@ class Ledger:
                     result["quarantined"] += row[3] == "quarantined"
                     result["legacy_reported_saved_bytes"] += row[5] if row[5] is not None else 0
             if not dry_run:
-                _check_target(self._db)
                 hook("before_commit")
+                _check_target(self._db)
                 self._db.commit()
             else:
                 self._db.rollback()
