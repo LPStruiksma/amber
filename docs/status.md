@@ -1,7 +1,10 @@
-# Integration status — INT 003
+# Integration status — INT 004
 M1 active. PR #7 and #8 squash merged (6bc4ad63a8528591878880565e26ca8f9dcad91b, 18fcaf5c54e07aa1ef40001f7ed2b8ea4ceebc02). F02 logical contract frozen for non-destructive foundation only; docs/f02-freeze.md governs both proposals and maps acceptance IDs. F08/C03 remain hard release blockers: no proven Android external writer exclusion. No destructive implementation/rollout authorized. F01 and F11a accepted previously. No new runtime tests this round.
 
 ## Authorized dispatch
 - CORE #9 F03: implement pure policy/config module in src/amber/policy.py and focused unit tests in tests/test_policy.py; follow freeze and section 4 of engine contract. Strict validation, immutable normalized policy ID, no source writes or encoder integration. Document interface for QA in PR. No new eligibility.
 - QA #10 F11b-a: independent acceptance cases in tests/test_policy_acceptance.py (may await CORE interface before execution) and capability investigation in docs/platform-capabilities.md. C03/C05/C06: isolated synthetic host experiments only; no Android guarantee inferred. Report gaps and test evidence. No competing implementation. Coordinate via issue #9/10.
 - INT: canonical source import, CI and licensing remain pending. Two PR limit; PHOTO/VIDEO/SERVICE/UI deferred until foundation interfaces implemented and integration capacity available. No AutoDev. Pause unattended legacy optimizer recommended; owner controls device.
+
+## INT 004 review / superseding dispatch
+PR #12 CORE policy and #11 QA draft reviewed; both remain open. CORE reports 7 unit methods pass; QA reports six host characterization probes, zero policy methods executed. INT has not rerun tests. No new milestone checkpoint accepted. Policy frozen dataclass exposes mutable __dict__ and direct construction can admit mutable mappings; fix accidental mutability and clarify trusted resolver boundary. CORE: revise existing PR #12, add regression and clarify threshold override semantics. QA: bind remaining schema cases to exact CORE API, execute both policy suites against exact revised head and record SHA/counts, run published compact probe if feasible, update existing PR #11. No new PRs or work items until these integrate. C03/F08 remain blocked; no Android proof. Source import/CI/license still pending. No production writes.
