@@ -67,3 +67,19 @@ This is logical consistency corruption, not a claim of malicious tamper resistan
 ### Remaining limitations
 
 WAL test deliberately leaves an uncommitted transaction open on synthetic source to verify snapshot behavior; this is not authorization to migrate with active legacy writers. SHM coordination bytes not compared. No power-loss/ENOSPC/concurrent target writer stress or target activation, actual device, CI or native commit accounting tests; these remain future gates as documented. Strict schema equivalence and local source identity assumptions remain CORE's documented limitations. All data synthetic; no production writes, media or personal databases. C03/F08 remain blocked. Rollback: revert two QA-only files.
+
+## QA 008 — revised F04 exact-head independent regression (2026-12-03)
+
+INT 005 authorization, #14 continuation. Pinned CORE #16 head `c687a5c3b47168defb7c1fdaa0c313fb9e485b60`, QA #15 pre-evidence head `73996c02dcff341c19b532a32eada2300010efd5`. Direct Git access failed DNS (git ls-remote). Retrieved all three files at immutable refs via GitHub connector, manually transcribed their complete UTF-8 content into an isolated local test tree; verified exact bytes by git hash-object both before and after execution. No test or implementation edits:
+
+| File | Verified Git blob SHA-1 |
+|---|---|
+| src/amber/ledger.py | f09f9fa702477a451f2c1808022bfba3a464d261 |
+| tests/test_ledger.py | 410d95bd6c9d1a78f565d88ee16deb75a32c6721 |
+| tests/test_ledger_acceptance.py | d61ad8a050ea567fe35219b16fc5a7e815175a41 |
+
+Python 3.13.5, SQLite 3.46.1, Linux 6.18.64 x86_64 GNU/Linux. Command: `PYTHONPATH=src python -m unittest discover -s tests -p 'test_ledger*.py' -v`. Actual output: Ran 24 tests in 1.334s; OK. CORE 10/10, independent QA 14/14, zero failures/errors/skips, exit 0. Original unchanged QA 007 strict corruption regression now passes; target bytes unchanged on rejection. New CORE tests exercised corruption on open, summary, legacy_rows, dry-run and import, and inconsistent derived savings even after recomputing the internal digest. Existing original preservation, exact raw history, quarantine, dry-run, replay, WAL snapshot, unknown/corrupt schemas, exception rollback and actual process exit before commit all passed again.
+
+ResourceWarnings were observed in the combined run. Separate exact CORE-suite rerun with `PYTHONPATH=src PYTHONTRACEMALLOC=5 python -W always::ResourceWarning -m unittest discover -s tests -p 'test_ledger.py' -v`: 10/10 pass in 0.430s. Allocation traceback identifies four unclosed connections in tests/test_ledger.py lines 87, 118, 122, 220 (test-owned sqlite3.connect context managers without explicit close). Recommend CORE test hygiene follow-up; this evidence does not establish a production ledger leak. QA did not edit CORE's files.
+
+**QA disposition:** prior L02/L06 logical accounting blocker resolved on this exact revision, recommend INT accept isolated staging F04 and F11b-b migration subset, subject to INT integration. Not full F11b, full native commit accounting, production activation or migration authority. Internal unkeyed digest/rederived values detect inconsistency, not deliberate coherent rewriting; controlled staging and quiesced legacy writers remain required. Full per-read validation scale unbenchmarked. No power-loss/ENOSPC/concurrent target writer stress, physical Android/CI tests, policy or baseline rerun in this activation. F05/F06/F07/F08 future gates and F08/C03 hard release block unchanged. No real media/database access, production changes, merge or deployment. Rollback: revert QA-only files. Historical failure above retained as characterization of old CORE revision.
