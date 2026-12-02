@@ -1,5 +1,5 @@
 """F03: pure policy resolution; no filesystem access or replacement authority."""
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from hashlib import sha256
 import json
 from types import MappingProxyType
@@ -138,8 +138,14 @@ def _deployment(value):
     return roots, exclusions, preview, app13, mins, caps
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, init=False)
 class EffectivePolicy:
+    """Immutable snapshot created by resolve_policy; not an authority credential.
+
+    Python code is trusted: this prevents ordinary accidental mutation and
+    unsupported construction, not deliberate use of reflection or private APIs.
+    Re-resolve trusted inputs rather than copying or deserializing this object.
+    """
     schema_version: int
     selected_profile: str
     operation_mode: str
@@ -154,6 +160,12 @@ class EffectivePolicy:
     deployment_limits: Mapping
     replacement_authorized: bool = False
 
+    def __init__(self, *args, **kwargs):
+        raise TypeError("use resolve_policy() to construct EffectivePolicy")
+
+    def __setstate__(self, state):
+        raise TypeError("EffectivePolicy cannot be restored; re-resolve trusted inputs")
+
     def canonical_json(self):
         def plain(value):
             if isinstance(value, Mapping):
@@ -161,7 +173,8 @@ class EffectivePolicy:
             if isinstance(value, tuple):
                 return [plain(v) for v in value]
             return value
-        return json.dumps(plain(vars(self)), sort_keys=True, separators=(",", ":"),
+        values = {field.name: getattr(self, field.name) for field in fields(self)}
+        return json.dumps(plain(values), sort_keys=True, separators=(",", ":"),
                           ensure_ascii=True, allow_nan=False)
 
     @property
@@ -169,12 +182,30 @@ class EffectivePolicy:
         return sha256(self.canonical_json().encode("utf-8")).hexdigest()
 
 
+def _resolved_policy(**values):
+    """Private construction after validation; inputs are owned immutable values."""
+    policy = object.__new__(EffectivePolicy)
+    if values.keys() != {field.name for field in fields(EffectivePolicy)}:
+        raise RuntimeError("internal policy fields mismatch")
+    for key, value in values.items():
+        object.__setattr__(policy, key, value)
+    return policy
+
+
 def resolve_policy(*, config=None, overrides=None, deployment=None):
-    """Resolve validated layers. Deployment is a trusted caller input, not a capability proof."""
+    """Only supported constructor; deployment is trusted input, not capability proof.
+
+    Owner minima can raise defaults. Only video_min_bytes may have a lower
+    owner floor, and it changes the default only if config or overrides
+    explicitly request a value at or above that floor. Every supplied layer
+    must satisfy the floor even when a later layer would replace its value.
+    """
     base, cli = _layer(config, "config"), _layer(overrides, "overrides")
     roots, denied, preview, app13, mins, caps = _deployment(deployment)
     profile = cli.get("selected_profile", base.get("selected_profile", "manual"))
     mode = cli.get("operation_mode", base.get("operation_mode", "inspect"))
+    # An owner-approved lower video floor permits an explicit request; it
+    # does not itself lower the default. All other numeric floors may only rise.
     floors = {k: mins.get(k, _THRESHOLD_DEFAULTS[k]) for k in _MIN_KEYS}
     thresholds = {**_THRESHOLD_DEFAULTS, **{k: max(_THRESHOLD_DEFAULTS[k], v) for k, v in floors.items()}}
     resources = dict(_RESOURCE_DEFAULTS)
@@ -221,14 +252,17 @@ def resolve_policy(*, config=None, overrides=None, deployment=None):
     limits = MappingProxyType({"present": deployment is not None, "root_allowlist": roots,
         "exclusions": denied, "allow_preview": preview, "allow_app13": app13,
         "minimum_thresholds": MappingProxyType(dict(mins)), "maximum_resources": MappingProxyType(dict(caps))})
-    return EffectivePolicy(SCHEMA_VERSION, profile, mode, allowed, tuple(sorted(excluded)),
-        MappingProxyType(thresholds), MappingProxyType(resources), MappingProxyType(dict(_RETRY)),
-        "unimplemented", MappingProxyType({"photo": "unimplemented", "video": "unimplemented"}),
-        _CAPABILITIES, limits)
+    return _resolved_policy(schema_version=SCHEMA_VERSION, selected_profile=profile,
+        operation_mode=mode, root_allowlist=allowed, exclusions=tuple(sorted(excluded)),
+        thresholds=MappingProxyType(thresholds), resource_limits=MappingProxyType(resources),
+        retry_policy=MappingProxyType(dict(_RETRY)), protection_version="unimplemented",
+        engine_versions=MappingProxyType({"photo": "unimplemented", "video": "unimplemented"}),
+        capabilities_required=_CAPABILITIES, deployment_limits=limits, replacement_authorized=False)
 
 
 def assert_current(policy, current):
-    if not isinstance(policy, EffectivePolicy) or not isinstance(current, EffectivePolicy) or policy.policy_id != current.policy_id:
+    """Compare resolved snapshots; not proof of provenance or commit authority."""
+    if type(policy) is not EffectivePolicy or type(current) is not EffectivePolicy or policy.policy_id != current.policy_id:
         raise ConfigError("stale or invalid effective policy")
 
 

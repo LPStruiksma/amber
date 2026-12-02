@@ -1,9 +1,9 @@
 import hashlib
 import json
 import unittest
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields, replace
 
-from amber.policy import ConfigError, assert_current, meets_savings, resolve_policy
+from amber.policy import ConfigError, EffectivePolicy, assert_current, meets_savings, resolve_policy
 
 
 class PolicyTests(unittest.TestCase):
@@ -107,6 +107,68 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             assert_current(p, resolve_policy(config={"root_allowlist": list(p.root_allowlist),
                                                    "resource_limits": {"workers": 2}}, deployment={}))
+
+    def test_no_accidental_mutation_or_unvalidated_construction(self):
+        owner = {"root_allowlist": ["/synthetic"], "allow_preview": True,
+                 "minimum_thresholds": {"video_min_bytes": 10_000_000},
+                 "maximum_resources": {"workers": 2}}
+        p = resolve_policy(deployment=owner)
+        digest, canonical = p.policy_id, p.canonical_json()
+        self.assertFalse(hasattr(p, "__dict__"))
+        with self.assertRaises(TypeError):
+            vars(p)
+        with self.assertRaises(AttributeError):
+            p.__dict__["operation_mode"] = "replace"
+        with self.assertRaises((AttributeError, TypeError)):
+            p.replacement_authorized = True
+        with self.assertRaises(TypeError):
+            p.__setstate__(["forged"])
+        values = {f.name: getattr(p, f.name) for f in fields(p)}
+        mutable = dict(p.thresholds)
+        values["thresholds"] = mutable
+        with self.assertRaises(TypeError):
+            EffectivePolicy(**values)
+        with self.assertRaises(TypeError):
+            EffectivePolicy()
+        with self.assertRaises(TypeError):
+            replace(p, thresholds=mutable)
+        mutable["photo_min_bytes"] = 1
+        owner["root_allowlist"].append("/outside")
+        owner["minimum_thresholds"]["video_min_bytes"] = 1
+        owner["maximum_resources"]["workers"] = 8
+        self.assertEqual(p.canonical_json(), canonical)
+        self.assertEqual(p.policy_id, digest)
+        self.assertFalse(p.replacement_authorized)
+        self.assertEqual(p.thresholds["photo_min_bytes"], 6_000_000)
+        self.assertEqual(p.root_allowlist, ("/synthetic",))
+        self.assertEqual(p.deployment_limits["minimum_thresholds"]["video_min_bytes"], 10_000_000)
+        self.assertEqual(p.resource_limits["workers"], 2)
+
+    def test_threshold_floor_and_override_precedence(self):
+        owner = {"minimum_thresholds": {"video_min_bytes": 10_000_000}}
+        def video(value):
+            return {"thresholds": {"video_min_bytes": value}}
+        self.assertEqual(resolve_policy(deployment=owner).thresholds["video_min_bytes"], 20_000_000)
+        self.assertEqual(resolve_policy(config=video(15_000_000), overrides=video(10_000_000),
+                                        deployment=owner).thresholds["video_min_bytes"], 10_000_000)
+        with self.assertRaises(ConfigError):
+            resolve_policy(config=video(9_999_999), overrides=video(20_000_000), deployment=owner)
+        with self.assertRaises(ConfigError):
+            resolve_policy(overrides=video(19_999_999), deployment={})
+        raised = {"minimum_thresholds": {"video_min_bytes": 30_000_000, "jpeg_saving_bps": 3000}}
+        self.assertEqual(resolve_policy(deployment=raised).thresholds["video_min_bytes"], 30_000_000)
+        self.assertEqual(resolve_policy(deployment=raised).thresholds["jpeg_saving_bps"], 3000)
+        with self.assertRaises(ConfigError):
+            resolve_policy(overrides=video(20_000_000), deployment=raised)
+        with self.assertRaises(ConfigError):
+            resolve_policy(deployment={"minimum_thresholds": {"jpeg_saving_bps": 1999}})
+        with self.assertRaises(ConfigError):
+            resolve_policy(overrides={"thresholds": {"jpeg_saving_bps": 1999}})
+
+    def test_canonical_identity_compatible_with_original_f03(self):
+        # Default digest captured from exact PR #12 pre-revision head.
+        self.assertEqual(resolve_policy().policy_id,
+                         "bde283fd91f65464aa12e44cf6445cb6c685cb3d42c68a4226b602e51fe7002a")
 
     def test_exact_savings(self):
         self.assertTrue(meets_savings(100, 80, 2000))
