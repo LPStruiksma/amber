@@ -5,14 +5,14 @@ All pending unless status says otherwise. Dependencies: F01 and F11a first; F02 
 - [x] F01 Acquire and audit exact production scripts
 - [x] F02 Shared engine interfaces (non-destructive freeze; F08/C03 remain blocked)
 - [x] F03 Central configuration (non-destructive scope)
-- [ ] F04 Versioned ledger and migration
+- [x] F04 Versioned ledger and migration (isolated staging only)
 - [ ] F05 Content fingerprints
 - [ ] F06 Generation-loss protection
 - [ ] F07 Global locking
 - [ ] F08 Transactional replacement and recovery
 - [ ] F09 Retry management
 - [ ] F10 Protection registry
-- [ ] F11 Automated tests (a baseline fixtures complete; b policy acceptance complete; remaining regression/fault injection pending)
+- [ ] F11 Automated tests (a baseline fixtures complete; b policy and isolated ledger acceptance complete; remaining regression/fault injection pending)
 - [ ] F12 Diagnostics
 ## M2
 - [ ] P01 Lossless JPEG
