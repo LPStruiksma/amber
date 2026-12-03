@@ -24,6 +24,6 @@ jobs:
         run: |
           python --version
           python -c 'import sqlite3; print(sqlite3.sqlite_version)'
-          for suite in policy ledger identity generation android_probe; do
+          for suite in policy ledger identity generation android_probe android_traversal; do
             python -m unittest discover -s tests -p "test_${suite}*.py" -v || exit 1
           done
