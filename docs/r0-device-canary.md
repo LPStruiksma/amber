@@ -17,3 +17,18 @@ Prerequisites: normal Termux account, Python >=3.10, curl, already granted share
   exit "$rc"
 )
 ```
+
+## Current approved follow-up (INT 015)
+Original synthetic fixture command above is historical; do not retry it. QA audit repair merged and post-merge run 47225133034 both jobs 120/120 verified. Owner may run only the pinned read-only traversal diagnostic against existing scratch, no storage writes apart from private script download, no escalation. Both explicit modes may be tested independently even if the other blocks. Send two fixed JSON reports; no raw errors, names or tracebacks. Partial is observation, not permission to optimize real media.
+
+```sh
+(
+  work=$(mktemp -d "$HOME/amber-traversal.XXXXXX") || exit 1
+  curl -fsSL 'https://raw.githubusercontent.com/LPStruiksma/amber/27e9f84820fda509a14aefe8976e01fd59e8a958/tools/android_traversal.py' -o "$work/check.py" || exit 1
+  python -c 'import hashlib,sys; b=open(sys.argv[1],"rb").read(); sys.exit(0 if hashlib.sha1(b"blob "+str(len(b)).encode()+b"\0"+b).hexdigest()=="973e6acf13692817e97940cdc7fe4da8d149ed0e" else 1)' "$work/check.py" || exit 1
+  root=/storage/emulated/0
+  scratch="$root/AMBER-scratch"
+  python "$work/check.py" --scratch "$scratch" --anchor "$root"
+  python "$work/check.py" --scratch "$scratch" --ancestor-mode opath
+)
+```
