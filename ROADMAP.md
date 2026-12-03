@@ -12,3 +12,6 @@ M5 V12 Intelligence (10–18h, optional): dashboard, forecasts, duplicate review
 M6 V13 Native (16–32h, conditional): Android scheduling, MediaCodec, optional ATLAS integration. Gate: measurable benefit, no ATLAS regressions, history migration, physical device acceptance, standalone retained.
 
 Estimates are rough engineering effort, not elapsed time. All releases require automated tests, disposable corpus, device canary and owner-approved rollout. No storage savings quota. See BACKLOG.md.
+
+## Incremental delivery
+See [storage-first release checkpoints](docs/release-checkpoints.md) for R0–R5 usable releases. Prioritize early manual photo/video value without waiving safety, platform or owner approval gates. Existing engineering milestones remain normative for full acceptance.
