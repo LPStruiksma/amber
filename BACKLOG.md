@@ -4,7 +4,7 @@ All pending unless status says otherwise. Dependencies: F01 and F11a first; F02 
 ## M1
 - [x] F01 Acquire and audit exact production scripts
 - [x] F02 Shared engine interfaces (non-destructive freeze; F08/C03 remain blocked)
-- [ ] F03 Central configuration (accepted on Python 3.13; Python 3.10 compatibility repair #27 pending)
+- [x] F03 Central configuration (non-destructive scope; Python 3.10/3.13 CI verified)
 - [x] F04 Versioned ledger and migration (isolated staging only)
 - [x] F05 Content fingerprints (Linux read-only scope; Android pending)
 - [x] F06 Generation-loss protection (pure decision gate; trusted provenance and persistence pending)
