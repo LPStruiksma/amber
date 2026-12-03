@@ -144,6 +144,32 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(p.deployment_limits["minimum_thresholds"]["video_min_bytes"], 10_000_000)
         self.assertEqual(p.resource_limits["workers"], 2)
 
+    def test_restore_rejects_complete_forged_state_without_mutation(self):
+        p = resolve_policy(deployment={"root_allowlist": ["/synthetic"],
+                                       "allow_preview": True,
+                                       "maximum_resources": {"workers": 2}})
+        original = {f.name: getattr(p, f.name) for f in fields(p)}
+        canonical, digest = p.canonical_json(), p.policy_id
+        forged = dict(original)
+        forged.update(schema_version=999, operation_mode="replace",
+                      root_allowlist=("/outside",), replacement_authorized=True,
+                      thresholds={"photo_min_bytes": 1}, resource_limits={"workers": 999})
+        complete = [forged[f.name] for f in fields(p)]
+        for state in (["forged"], complete, tuple(complete), forged, None):
+            with self.subTest(state_type=type(state).__name__):
+                with self.assertRaises(TypeError):
+                    p.__setstate__(state)
+                self.assertEqual(p.canonical_json(), canonical)
+                self.assertEqual(p.policy_id, digest)
+                for name, value in original.items():
+                    self.assertIs(getattr(p, name), value)
+                self.assertFalse(p.replacement_authorized)
+                assert_current(p, resolve_policy(deployment={
+                    "root_allowlist": ["/synthetic"], "allow_preview": True,
+                    "maximum_resources": {"workers": 2}}))
+        with self.assertRaises(TypeError):
+            p.thresholds["photo_min_bytes"] = 1
+
     def test_threshold_floor_and_override_precedence(self):
         owner = {"minimum_thresholds": {"video_min_bytes": 10_000_000}}
         def video(value):
