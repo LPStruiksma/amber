@@ -1,6 +1,9 @@
 # AMBER — working agreement
 Build a useful personal tool, not an enterprise compliance platform. The owner wants fun, momentum and frequent tangible results. Prefer the shortest sensible route to a working feature. Working software, real demonstrations and actual storage savings matter more than architectural completeness, paperwork or test counts.
 
+## Build on what already works
+AMBER evolves the owner's existing working photo/video optimizers, which have already saved numerous gigabytes on the actual phone. Treat AMBER_baseline.zip and its audited behavior as the practical starting point, not just historical test material. Prefer targeted improvements and reuse of working format detection, codec commands, metadata handling, thresholds and Termux workflows over wholesale rewrites. Compare changes against baseline value and preserve useful behavior unless an explicit improvement or concrete defect justifies changing it. The standalone demos are incremental experiments, not the end goal. Keep the existing safety guardrails for new releases; do not silently discard previous functionality or relax protection.
+
 ## Keep it light
 - Every round should aim for something demonstrable: a working command, a before/after result, an actual measurement, or a noticeably better user experience. When blocked, pivot to independent useful work rather than spending repeated rounds on one obstacle.
 - Start with the simplest working solution. Reuse trusted existing libraries and baseline behavior. Do not invent infrastructure, elaborate abstractions, exhaustive adversarial scenarios or controls for speculative low-impact risks. Add complexity when a concrete need justifies it.
