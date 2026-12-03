@@ -104,8 +104,10 @@ class TraversalAcceptance(unittest.TestCase):
     def test_actual_cli_read_only_audit(self):
         # Audit only the diagnostic call, after imports. Reject file opens other
         # than read-only directory handles and procfs fdinfo, plus mutations.
-        code = '''import json, os, sys
+        code = '''import codecs, json, os, sys
 from tools import android_traversal as t
+# Initialize the codec before auditing diagnostic file access.
+codecs.lookup('ascii')
 def audit(event, args):
     if event == 'open':
         path, mode, flags = args
@@ -121,7 +123,8 @@ for kwargs in ({}, {'anchor': sys.argv[2]}, {'ancestor_mode': 'opath'}):
 '''
         before = self.marker.stat()
         p = subprocess.run([sys.executable, "-c", code, str(self.scratch), str(self.anchor)],
-                           capture_output=True, text=True, timeout=15, check=True)
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stderr, "")
         reports = [json.loads(line) for line in p.stdout.splitlines()]
         self.assertEqual([r["status"] for r in reports], ["ok", "partial", "partial"])
