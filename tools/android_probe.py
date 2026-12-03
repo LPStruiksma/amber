@@ -16,7 +16,7 @@ import uuid
 
 _CHECKS = ("scratch_traversal", "exclusive_directory", "exclusive_file",
            "regular_single_link", "stable_stat", "full_hash",
-           "descriptor_relative_read", "procfs_descriptor",
+           "descriptor_relative_read", "opath_pin", "procfs_descriptor",
            "procfs_mount_id", "file_fsync", "directory_fsync",
            "namespace_recheck")
 _FILESYSTEMS = frozenset({"overlay", "tmpfs", "ext4", "xfs", "btrfs",
@@ -195,6 +195,7 @@ def probe(scratch):
             checks["procfs_mount_id"] = "pass" if mounted else "unavailable"
             directory_name = "amber-probe-" + uuid.uuid4().hex
             directory = fixture = None
+            created_identity = None
             fixture_created = False
             try:
                 os.mkdir(directory_name, mode=0o700, dir_fd=parent)
@@ -204,8 +205,14 @@ def probe(scratch):
             report["cleanup"] = "retained"
             checks["exclusive_directory"] = "pass"
             try:
+                created_identity = _identity(_entry(parent, directory_name))
+                if created_identity[2] != stat.S_IFDIR:
+                    raise ValueError("unexpected scratch entry")
                 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-                directory = _own(stack, os.open(directory_name, flags, dir_fd=parent))
+                opened = _own(stack, os.open(directory_name, flags, dir_fd=parent))
+                if _identity(os.fstat(opened)) != created_identity:
+                    raise ValueError("scratch identity changed")
+                directory = opened
                 if not _namespace(parts, chain, parent, directory, directory_name):
                     raise ValueError("namespace changed")
                 if os.listdir(directory):
@@ -248,8 +255,18 @@ def probe(scratch):
                                 and _read(fd) == _PAYLOAD)
 
                 _attempt(checks, "descriptor_relative_read", lambda: reopened(_NAME, True))
-                _attempt(checks, "procfs_descriptor", lambda: reopened(
-                    "/proc/self/fd/" + str(fixture), False))
+                if hasattr(os, "O_PATH"):
+                    try:
+                        pin = _own(stack, os.open(_NAME, os.O_PATH | os.O_NOFOLLOW |
+                                                  os.O_CLOEXEC, dir_fd=directory))
+                        checks["opath_pin"] = "pass" if _stat_binding(os.fstat(pin)) == _stat_binding(after) else "fail"
+                        if checks["opath_pin"] == "pass":
+                            _attempt(checks, "procfs_descriptor", lambda: reopened(
+                                "/proc/self/fd/" + str(pin), False))
+                    except (OSError, ValueError, NotImplementedError):
+                        checks["opath_pin"] = "unavailable"
+                else:
+                    checks["opath_pin"] = "unavailable"
                 _attempt(checks, "directory_fsync", lambda: os.fsync(directory) is None)
                 _attempt(checks, "namespace_recheck", lambda: (
                     _namespace(parts, chain, parent, directory, directory_name) and
