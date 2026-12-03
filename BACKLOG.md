@@ -4,15 +4,15 @@ All pending unless status says otherwise. Dependencies: F01 and F11a first; F02 
 ## M1
 - [x] F01 Acquire and audit exact production scripts
 - [x] F02 Shared engine interfaces (non-destructive freeze; F08/C03 remain blocked)
-- [x] F03 Central configuration (non-destructive scope)
+- [ ] F03 Central configuration (accepted on Python 3.13; Python 3.10 compatibility repair #27 pending)
 - [x] F04 Versioned ledger and migration (isolated staging only)
 - [x] F05 Content fingerprints (Linux read-only scope; Android pending)
-- [x] F06 Generation-loss protection (pure decision gate; trusted provenance and persistence pending) (pure decision gate accepted; trusted provenance and persistence pending)
+- [x] F06 Generation-loss protection (pure decision gate; trusted provenance and persistence pending)
 - [ ] F07 Global locking
 - [ ] F08 Transactional replacement and recovery
 - [ ] F09 Retry management
 - [ ] F10 Protection registry
-- [ ] F11 Automated tests (a baseline fixtures complete; b policy, isolated ledger Linux identity and generation decision acceptance complete; remaining regression/fault injection pending)
+- [ ] F11 Automated tests (a baseline fixtures complete; b policy, isolated ledger, Linux identity and generation decision acceptance complete; remaining regression/fault injection pending)
 - [ ] F12 Diagnostics
 ## M2
 - [ ] P01 Lossless JPEG
