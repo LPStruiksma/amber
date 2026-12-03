@@ -163,9 +163,6 @@ class EffectivePolicy:
     def __init__(self, *args, **kwargs):
         raise TypeError("use resolve_policy() to construct EffectivePolicy")
 
-    def __setstate__(self, state):
-        raise TypeError("EffectivePolicy cannot be restored; re-resolve trusted inputs")
-
     def canonical_json(self):
         def plain(value):
             if isinstance(value, Mapping):
@@ -180,6 +177,16 @@ class EffectivePolicy:
     @property
     def policy_id(self):
         return sha256(self.canonical_json().encode("utf-8")).hexdigest()
+
+
+def _reject_policy_state(self, state):
+    raise TypeError("EffectivePolicy cannot be restored; re-resolve trusted inputs")
+
+
+# Python 3.10's frozen/slotted dataclass transformation installs its own
+# state-restoration method even when the class supplied one. Install our
+# rejection guard on the final class, after decoration, on every version.
+EffectivePolicy.__setstate__ = _reject_policy_state
 
 
 def _resolved_policy(**values):
