@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -84,7 +85,7 @@ class LedgerTests(unittest.TestCase):
             ledger.import_legacy([source])
             with self.assertRaises(LedgerError):
                 ledger.import_legacy([LegacySource("new-id", "video", source.path)])
-            with sqlite3.connect(source.path) as db:
+            with closing(sqlite3.connect(source.path)) as db, db:
                 db.execute("UPDATE completed SET saved=60")
             with self.assertRaises(LedgerError):
                 ledger.import_legacy([source])
@@ -115,11 +116,11 @@ class LedgerTests(unittest.TestCase):
             with self.assertRaises(LedgerError):
                 ledger.import_legacy([valid, invalid])
             self.assertEqual(ledger.summary()["sources"], 0)
-            with sqlite3.connect(valid.path) as db:
+            with closing(sqlite3.connect(valid.path)) as db, db:
                 db.execute("PRAGMA user_version=9")
             with self.assertRaises(LedgerError):
                 ledger.import_legacy([valid])
-        with sqlite3.connect(self.target) as db:
+        with closing(sqlite3.connect(self.target)) as db, db:
             db.execute("PRAGMA user_version=2")
         before = digest(self.target)
         with self.assertRaises(LedgerError):
@@ -217,7 +218,7 @@ class LedgerTests(unittest.TestCase):
             with self.assertRaises(LedgerError):
                 ledger.import_legacy([s, s])
             self.assertEqual(ledger.summary()["sources"], 0)
-        with sqlite3.connect(self.target) as db:
+        with closing(sqlite3.connect(self.target)) as db, db:
             db.execute("CREATE TABLE foreign_table(x)")
         with self.assertRaises(LedgerError):
             Ledger.open(self.target)
