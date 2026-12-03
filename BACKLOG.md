@@ -7,7 +7,7 @@ All pending unless status says otherwise. Dependencies: F01 and F11a first; F02 
 - [x] F03 Central configuration (non-destructive scope)
 - [x] F04 Versioned ledger and migration (isolated staging only)
 - [x] F05 Content fingerprints (Linux read-only scope; Android pending)
-- [ ] F06 Generation-loss protection (pure decision gate accepted; trusted provenance and persistence pending)
+- [x] F06 Generation-loss protection (pure decision gate; trusted provenance and persistence pending) (pure decision gate accepted; trusted provenance and persistence pending)
 - [ ] F07 Global locking
 - [ ] F08 Transactional replacement and recovery
 - [ ] F09 Retry management
