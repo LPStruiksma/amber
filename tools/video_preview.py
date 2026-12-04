@@ -215,9 +215,13 @@ def verify(src, cand, details, timeout, probe=ffprobe):
     return 'ok'
 
 
-def videos(root, skip):
-    """Walk the folder like the original optimizer, skipping caches, Android data and scratch."""
-    for base, dirs, files in os.walk(root):
+def videos(root, skip, errors):
+    """Walk the folder like the original optimizer, skipping caches, Android data and scratch.
+
+    Folders that cannot be read are appended to errors (the exact OSError) instead of
+    being skipped silently, which is os.walk's default.
+    """
+    for base, dirs, files in os.walk(root, onerror=errors.append):
         dirs[:] = sorted(d for d in dirs if d.casefold() not in SKIP_DIRS and
                          not d.startswith(SCRATCH_PREFIX) and Path(base, d) != skip and
                          not (Path(base).name == 'Android' and d in ('data', 'obb', 'media')))
@@ -254,8 +258,9 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
     work = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=parent))
     same_volume = os.stat(work).st_dev == os.stat(root).st_dev
     attempted_bytes = 0
+    walk_errors = []
     try:
-        for path in videos(root, work):
+        for path in videos(root, work, walk_errors):
             if counts['attempted'] >= max_videos:
                 stop = 'video_limit'
                 break
@@ -314,6 +319,10 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                 if row is not None and 'reason' not in row:
                     row['reason'] = why
     finally:
+        for exc in walk_errors:
+            reasons[f'folder-read-failure:{type(exc).__name__}: {exc}'] += 1
+        if walk_errors and stop == 'complete':
+            stop = 'incomplete_unreadable_folders'
         cleanup_error = None
         try:
             shutil.rmtree(work)
@@ -327,6 +336,8 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
         encode=dict(codec='libx265', preset='medium', crf=20, audio='copy'),
         scratch_same_volume=same_volume, scratch_removed=not work.exists(),
         scratch_cleanup_error=cleanup_error,
+        unreadable_folders=[dict(error=f'{type(e).__name__}: {e}', errno=e.errno, folder=e.filename)
+                            for e in walk_errors],
         scratch_left_behind=str(work) if work.exists() else None,
         elapsed_seconds=round(time.monotonic() - started, 3),
         actual_reclaimed_bytes=0, originals_modified=False)

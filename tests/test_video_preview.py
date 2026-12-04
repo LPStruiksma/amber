@@ -203,6 +203,25 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertEqual(vp.eligibility(mp4, 1, 0, probe('abc', '6'))[1],
                          "unusual-framerate:0.000 (avg_frame_rate='abc')")
 
+    def test_unreadable_folder_is_reported_not_skipped(self):
+        locked = self.root / 'zz_locked'
+        real = os.scandir
+
+        def scandir(path='.'):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == locked:
+                raise PermissionError(13, 'Permission denied', str(locked))
+            return real(path)
+        locked.mkdir()
+        self.addCleanup(locked.rmdir)
+        with patch('os.scandir', scandir):
+            report = self.scan()
+        self.assertEqual(report['stop_reason'], 'incomplete_unreadable_folders')
+        msg = f"PermissionError: [Errno 13] Permission denied: '{locked}'"
+        self.assertEqual(report['unreadable_folders'], [dict(error=msg, errno=13, folder=str(locked))])
+        self.assertEqual(report['reasons']['folder-read-failure:' + msg], 1)
+        self.assertEqual(report['reasons']['verified'], 2)
+        self.assertEqual(self.scan()['unreadable_folders'], [])
+
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
         with patch('sys.stderr', err), patch('sys.stdout', out):
