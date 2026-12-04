@@ -13,6 +13,9 @@ from unittest.mock import patch
 
 from PIL import Image, PngImagePlugin
 
+if 'AMBER_BASELINE_DIR' not in os.environ:
+    raise unittest.SkipTest('local baseline directory required (AMBER_BASELINE_DIR)')
+
 BASE = Path(os.environ['AMBER_BASELINE_DIR']).resolve()
 
 

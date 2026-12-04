@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 1,
+  "project": {
+    "id": "amber",
+    "displayName": "AMBER",
+    "repository": "LPStruiksma/amber",
+    "defaultBranch": "main",
+    "trustedDevelopmentBranches": [
+      "main"
+    ]
+  },
+  "authority": {
+    "autonomyMode": "auto-merge-low-risk",
+    "automationBranchPrefix": "claude/",
+    "protectedBranches": [
+      "main"
+    ],
+    "humanOnly": [
+      "destructive-media-operations",
+      "real-media-replacement-release",
+      "owner-phone-permissions-or-device-control",
+      "personal-media-or-private-paths",
+      "external-service-spend",
+      "security-and-privacy-policy-changes",
+      "safety-contract-or-threshold-changes",
+      "authority-and-workflow-changes"
+    ],
+    "forbiddenPaths": [
+      ".env",
+      ".env.*",
+      "private/**",
+      "local/**",
+      "fixtures/private/**",
+      "secrets/**",
+      "baseline/**",
+      "evidence/raw/**",
+      "eval/held-out/**"
+    ],
+    "protection": {
+      "schemaVersion": 1,
+      "unconditionalHumanOnlyPaths": [
+        ".autodev/**",
+        ".github/**",
+        "SECURITY.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".claude/**",
+        ".mcp.json",
+        "docs/safety-contract.md"
+      ],
+      "semanticAuthoritySensitivePaths": [
+        ".autodev/**",
+        ".github/**",
+        "docs/safety-contract.md"
+      ],
+      "candidateHardReadDenied": [
+        ".env",
+        ".env.*",
+        "private/**",
+        "local/**",
+        "fixtures/private/**",
+        "secrets/**",
+        "baseline/**",
+        "evidence/raw/**",
+        "eval/held-out/**"
+      ],
+      "candidateHardWriteDenied": [
+        ".autodev/**",
+        ".github/**",
+        "SECURITY.md",
+        ".env",
+        ".env.*",
+        "private/**",
+        "local/**",
+        "fixtures/private/**",
+        "secrets/**",
+        "baseline/**",
+        "evidence/raw/**",
+        "eval/held-out/**"
+      ],
+      "evaluationCanaryFrozenPaths": [
+        ".autodev/**",
+        ".github/**",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "SECURITY.md"
+      ],
+      "tenantLocalNarrowing": {
+        "candidateExecutionBoundary": "narrow-only",
+        "platformHardFloorOverride": "forbidden"
+      }
+    }
+  },
+  "state": {
+    "requiredDocs": [
+      "README.md",
+      "AGENTS.md",
+      "ROADMAP.md",
+      "docs/status.md",
+      "docs/safety-contract.md",
+      "docs/release-checkpoints.md"
+    ],
+    "recentDocGroups": [],
+    "excludedPaths": [
+      ".env",
+      ".env.*",
+      "private/**",
+      "local/**",
+      "fixtures/private/**",
+      "secrets/**",
+      "baseline/**",
+      "evidence/raw/**",
+      "eval/held-out/**"
+    ],
+    "maxCharsPerDocument": 40000,
+    "maxTotalChars": 120000,
+    "minHeadroomChars": 20000,
+    "maxRecentCommits": 24
+  },
+  "commands": {
+    "check": "PYTHONPATH=src python -m unittest discover -s tests"
+  },
+  "review": {
+    "enabled": true,
+    "maxCorrectionLoops": 2,
+    "configPath": null,
+    "captureCommand": null
+  },
+  "budgets": {
+    "maxAutonomousTransitionsPerCycle": 4,
+    "maxModelCostUsdPerCycle": 0,
+    "maxWallClockMinutesPerCycle": 60,
+    "maxRetriesPerTransition": 1
+  },
+  "promotion": {
+    "requireChecks": true,
+    "requireIndependentReview": true,
+    "allowDirectProtectedBranchWrite": false,
+    "autoMergeCategories": [
+      "routine"
+    ],
+    "humanMergePaths": [
+      ".autodev/**",
+      ".github/**",
+      "SECURITY.md",
+      "AGENTS.md",
+      "CLAUDE.md",
+      ".claude/**",
+      ".mcp.json",
+      "docs/safety-contract.md"
+    ],
+    "authoritySensitivePaths": [
+      ".autodev/**",
+      ".github/**",
+      "docs/safety-contract.md"
+    ]
+  }
+}
