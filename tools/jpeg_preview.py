@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import warnings
 
 from PIL import Image, JpegImagePlugin
 
@@ -25,7 +26,7 @@ def require(condition, reason):
 
 
 def classify(data):
-    """Narrow ordinary JFIF, 8-bit three-component baseline, one scan only."""
+    """Ordinary 8-bit baseline grayscale/YCbCr, one scan, supported APP metadata."""
     require(len(data) <= MAX_BYTES and data[:2] == b'\xff\xd8', 'unsupported_input')
     pos, metadata, frame = 2, [], None
     seen = set()
@@ -37,27 +38,41 @@ def classify(data):
         require(length >= 2 and end <= len(data), 'invalid_length')
         payload = data[pos+4:end]
         pos = end
-        if marker in (0xe0, 0xe1):
-            require(marker not in seen and frame is None, 'unsupported_metadata')
+        if marker in (0xe0, 0xe1, 0xe2):
+            require((marker == 0xe2 or marker not in seen) and frame is None, 'unsupported_metadata')
             if marker == 0xe0:
                 require(len(payload) == 14 and payload[:5] == b'JFIF\0' and
                         payload[5] == 1 and payload[6] <= 2 and payload[7] <= 2 and
                         payload[8:10] != b'\0\0' and payload[10:12] != b'\0\0' and
                         payload[12:] == b'\0\0', 'unsupported_jfif')
-            else:
+            elif marker == 0xe1:
                 require(payload.startswith(b'Exif\0\0'), 'unsupported_app1')
+            else:
+                require(payload.startswith(b'ICC_PROFILE\0') and len(payload) > 14,
+                        'unsupported_app2')
             metadata.append((marker, payload))
         elif marker == 0xc0:
-            require(frame is None and len(payload) == 15 and payload[0] == 8 and
-                    payload[5] == 3 and payload[6::3] == b'\x01\x02\x03', 'unsupported_frame')
+            require(frame is None and len(payload) >= 6 and payload[0] == 8,
+                    'unsupported_frame')
+            count = payload[5]
+            require(count in (1, 3) and len(payload) == 6+3*count and
+                    payload[6::3] == bytes(range(1, count+1)), 'unsupported_frame')
             h, w = int.from_bytes(payload[1:3], 'big'), int.from_bytes(payload[3:5], 'big')
-            require(0 < w*h <= MAX_PIXELS and payload[7] in (0x11, 0x21, 0x22) and
-                    payload[10] == payload[13] == 0x11, 'unsupported_dimensions_or_sampling')
+            sampling_ok = (payload[7] == 0x11 if count == 1 else
+                           payload[7] in (0x11, 0x21, 0x22) and payload[10] == payload[13] == 0x11)
+            require(0 < w*h <= MAX_PIXELS and sampling_ok, 'unsupported_dimensions_or_sampling')
             frame = payload
         elif marker == 0xda:
-            require(frame is not None and 0xe0 in seen and 0xdb in seen and 0xc4 in seen and
-                    len(payload) == 10 and payload[0] == 3 and payload[1::2][:3] == b'\x01\x02\x03' and
+            require(frame is not None and (0xe0 in seen or 0xe1 in seen) and
+                    0xdb in seen and 0xc4 in seen, 'unsupported_scan')
+            count = frame[5]
+            require(len(payload) == 4+2*count and payload[0] == count and
+                    payload[1:1+2*count:2] == bytes(range(1, count+1)) and
                     payload[-3:] == b'\x00\x3f\x00', 'unsupported_scan')
+            chunks = [p for code, p in metadata if code == 0xe2]
+            if chunks:
+                require(count == 3 and all(p[12] == i and p[13] == len(chunks)
+                                           for i, p in enumerate(chunks, 1)), 'unsupported_icc_sequence')
             while True:
                 pos = data.find(b'\xff', pos)
                 require(pos >= 0 and pos+1 < len(data), 'missing_eoi')
@@ -72,16 +87,74 @@ def classify(data):
     raise PreviewError('missing_scan')
 
 
+# Common camera tags with self-contained values; no thumbnails, MakerNote,
+# unknown private tags or embedded image/offset-bearing extensions.
+_IFD0 = {256, 257, 270, 271, 272, 274, 282, 283, 296, 305, 306, 315,
+         33432, 34665, 34853}
+_EXIF = {33434, 33437, 34850, 34855, 34864, 34865, 34866, 36864, 36867,
+         36868, 36880, 36881, 36882, 37121, 37122, 37377, 37378, 37379,
+         37380, 37381, 37382, 37383, 37384, 37385, 37386, 37520, 37521,
+         37522, 40960, 40961, 40962, 40963, 41495, 41728, 41729, 41985,
+         41986, 41987, 41988, 41989, 41990, 41991, 41992, 41993, 41994,
+         41996, 42032, 42033, 42034, 42035, 42036, 42037}
+
+
+def check_exif(im):
+    if 'exif' not in im.info:
+        return
+    raw = im.info['exif']
+    require(not any(token in raw.lower() for token in
+                    (b'motionphoto', b'microvideo', b'gainmap', b'hdrgm', b'gcontainer')),
+            'unsupported_exif')
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            exif = im.getexif()
+            require(set(exif) <= _IFD0 and
+                    (274 not in exif or type(exif[274]) is int and 1 <= exif[274] <= 8) and
+                    (270 not in exif or type(exif[270]) is str and exif[270].isascii()),
+                    'unsupported_exif')
+            details = exif.get_ifd(34665) if 34665 in exif else {}
+            gps = exif.get_ifd(34853) if 34853 in exif else {}
+            require(set(details) <= _EXIF and set(gps) <= set(range(32)), 'unsupported_exif')
+            require(40961 not in details or details[40961] in (1, 65535), 'unsupported_exif_color')
+            # Canonical roundtrip is a conservative layout check only. The
+            # encoder copies the original APP bytes, never this serialization.
+            require(exif.tobytes() == raw, 'unsupported_exif')
+    except (OSError, ValueError, TypeError, KeyError, IndexError, SyntaxError, Warning) as exc:
+        if isinstance(exc, PreviewError):
+            raise
+        raise PreviewError('unsupported_exif') from None
+
+
+def check_icc(im):
+    chunks = [payload for tag, payload in im.applist if tag == 'APP2']
+    if not chunks and 'icc_profile' not in im.info:
+        return
+    raw = im.info.get('icc_profile')
+    require(raw == b''.join(p[14:] for p in chunks), 'unsupported_icc')
+    require(isinstance(raw, bytes) and 128 <= len(raw) <= 1024*1024 and
+            int.from_bytes(raw[:4], 'big') == len(raw) and raw[36:40] == b'acsp' and
+            raw[12:16] in (b'mntr', b'scnr') and raw[16:20] == b'RGB ' and
+            raw[20:24] in (b'XYZ ', b'Lab ') and im.mode == 'RGB', 'unsupported_icc')
+    try:
+        from PIL import ImageCms
+    except ImportError:
+        raise PreviewError('unsupported_icc') from None
+    try:
+        profile = ImageCms.ImageCmsProfile(io.BytesIO(raw))
+        require(profile.profile.is_matrix_shaper, 'unsupported_icc')
+        # Verify the profile is usable for ordinary RGB interpretation.
+        ImageCms.buildTransform(profile, ImageCms.createProfile('sRGB'), 'RGB', 'RGB')
+    except (ImportError, OSError, ValueError, TypeError, ImageCms.PyCMSError):
+        raise PreviewError('unsupported_icc') from None
+
+
 def pixels(data):
     with Image.open(io.BytesIO(data)) as im:
-        require(im.format == 'JPEG' and im.mode == 'RGB', 'unsupported_color')
-        exif = im.getexif()
-        if 'exif' in im.info:
-            # Only canonical, flat orientation/description EXIF is supported.
-            require(set(exif) <= {270, 274} and
-                    (274 not in exif or type(exif[274]) is int and 1 <= exif[274] <= 8) and
-                    (270 not in exif or type(exif[270]) is str and exif[270].isascii()) and
-                    exif.tobytes() == im.info['exif'], 'unsupported_exif')
+        require(im.format == 'JPEG' and im.mode in ('RGB', 'L'), 'unsupported_color')
+        check_exif(im)
+        check_icc(im)
         im.load()
         return im.size, im.tobytes(), im.info, im.quantization, JpegImagePlugin.get_sampling(im)
 
