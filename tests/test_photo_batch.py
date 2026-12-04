@@ -202,6 +202,26 @@ class PhotoBatchTests(unittest.TestCase):
         self.assertEqual(h['no_v7_record']['count'], 3)
         self.assertEqual(db.read_bytes(), raw_db)
 
+    def test_edit_during_validation_keeps_the_edit(self):
+        from unittest import mock
+        real = b.codec.validate_pair
+        target = self.folder/'a.jpg'
+        edited = self.files['a.jpg']+b'synthetic edit'
+
+        def editing(original, candidate):
+            result = real(original, candidate)
+            # Only the final pre-swap check runs while the candidate sits beside the source.
+            if list(self.folder.glob('.amber-candidate-*-a.jpg')) and target.read_bytes() == self.files['a.jpg']:
+                target.write_bytes(edited)
+            return result
+        with mock.patch.object(b.codec, 'validate_pair', editing):
+            report = b.run(self.archive, self.folder, apply=True, home=self.home, min_mb=0,
+                           min_free_bytes=0)
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertEqual(report['reasons']['source_changed_before_replace'], 1)
+        self.assertEqual(report['replaced'], 2)
+        self.assertFalse(list(self.folder.rglob('.amber-candidate-*')))
+
     def test_limit(self):
         report = self.cli('--apply', '--limit', '1')
         self.assertEqual((report['jpeg_checked'], report['stop_reason']), (1, 'limit'))

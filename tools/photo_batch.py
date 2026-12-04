@@ -517,6 +517,9 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
         codec.validate_pair(source_bytes, cand_bytes)
         floor = AI_FLOOR if kind[1] else ORDINARY_FLOOR
         codec.require(old['stat'][2]-new['stat'][2] >= old['stat'][2]*floor, 'savings_below_floor')
+        # Validation takes a while: bind the source again (full hash) right before the swap.
+        codec.require(binding(path) == old, 'source_changed_before_replace')
+        codec.require(binding(candidate) == new, 'candidate_changed')
     except codec.PreviewError as exc:
         os.unlink(candidate)
         sync_directory(path.parent)
