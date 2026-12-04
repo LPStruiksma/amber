@@ -310,7 +310,11 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                 if row is not None and 'reason' not in row:
                     row['reason'] = why
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        cleanup_error = None
+        try:
+            shutil.rmtree(work)
+        except OSError as exc:
+            cleanup_error = f'{type(exc).__name__}: {exc}'
     return dict(
         stop_reason=stop, files_examined=counts['files'], eligible=counts['eligible'],
         attempted=counts['attempted'], formats_seen=dict(formats), reasons=dict(reasons),
@@ -318,6 +322,8 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
         thresholds=dict(min_mb=min_mb, min_saving_percent=round(min_saving * 100, 1)),
         encode=dict(codec='libx265', preset='medium', crf=20, audio='copy'),
         scratch_same_volume=same_volume, scratch_removed=not work.exists(),
+        scratch_cleanup_error=cleanup_error,
+        scratch_left_behind=str(work) if work.exists() else None,
         elapsed_seconds=round(time.monotonic() - started, 3),
         actual_reclaimed_bytes=0, originals_modified=False)
 

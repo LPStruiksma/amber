@@ -178,6 +178,20 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(err, "timeout after 1s; stderr: 'early'; stdout: 'out'")
 
+    def test_scratch_cleanup_failure_is_reported(self):
+        real = shutil.rmtree
+        with patch.object(vp.shutil, 'rmtree', side_effect=PermissionError(13, 'Permission denied', 'x')):
+            report = self.scan(max_videos=1)
+        self.assertEqual(report['scratch_cleanup_error'], "PermissionError: [Errno 13] Permission denied: 'x'")
+        left = report['scratch_left_behind']
+        self.assertFalse(report['scratch_removed'])
+        self.assertTrue(Path(left).name.startswith(vp.SCRATCH_PREFIX))
+        self.assertEqual(report['videos'][0]['reason'], 'verified')
+        real(left)
+        clean = self.scan(max_videos=1)
+        self.assertIsNone(clean['scratch_cleanup_error'])
+        self.assertIsNone(clean['scratch_left_behind'])
+
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
         with patch('sys.stderr', err), patch('sys.stdout', out):
