@@ -3,27 +3,37 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   foundation:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ['3.10', '3.13']
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Run non-destructive foundation tests
+      - name: Install codec tools used by the baseline (libjpeg headers, jpegtran, optipng, gifsicle, ffmpeg)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libjpeg-dev libjpeg-turbo-progs optipng gifsicle ffmpeg
+          python -m pip install --quiet Pillow
+      - name: Run the whole non-destructive test suite
+        # Tests that need the private baseline archive skip here: it never enters this public repo.
         env:
           PYTHONPATH: src
         run: |
           python --version
-          python -c 'import sqlite3; print(sqlite3.sqlite_version)'
-          for suite in policy ledger identity generation android_probe android_traversal; do
-            python -m unittest discover -s tests -p "test_${suite}*.py" -v || exit 1
-          done
+          python -c 'import sqlite3, PIL; print(sqlite3.sqlite_version, PIL.__version__)'
+          python -m unittest discover -s tests -v
