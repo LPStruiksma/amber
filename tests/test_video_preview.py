@@ -169,6 +169,21 @@ class VideoPreviewTests(unittest.TestCase):
                          ['ffprobe-failed: synthetic probe error'] * 2)
         self.assertEqual(report['totals']['verified_saved_bytes'], 0)
 
+    def test_failure_text_has_no_private_paths_by_default(self):
+        real = vp.command
+
+        def failing(src, dest, seconds=None, start=None):
+            c = real(src, dest, seconds, start)
+            return c[:c.index('-i') + 1] + [str(src) + '.missing'] + c[c.index('-i') + 2:]
+        with patch.object(vp, 'command', failing):
+            report = self.scan(max_videos=1)
+            shown = self.scan(max_videos=1, show_paths=True)
+        reason = report['videos'][0]['reason']
+        self.assertIn('Error opening input file <video>.missing.', reason)
+        self.assertNotIn(str(self.root), json.dumps(report))
+        self.assertNotIn('a_good', json.dumps(report))
+        self.assertIn(str(self.root / 'a_good.mp4.missing'), shown['videos'][0]['reason'])
+
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
         with patch('sys.stderr', err), patch('sys.stdout', out):

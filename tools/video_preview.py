@@ -215,6 +215,13 @@ def videos(root, skip):
                 yield path
 
 
+def without_paths(text, *paths):
+    """Raw diagnostic text with private locations swapped for placeholders; nothing else changes."""
+    for path, label in sorted(((str(p), label) for p, label in paths if p), key=lambda x: -len(x[0])):
+        text = text.replace(path, label)
+    return text
+
+
 def identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -251,6 +258,8 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                 break
             counts['files'] += 1
             row = None
+            private = ((work, '<scratch>'), (path, '<video>'), (root, '<folder>'),
+                       (path.name, '<video-name>'), (parent, '<scratch-parent>'))
             formats[path.suffix.lower()] += 1
             try:
                 info = path.stat(follow_symlinks=False)
@@ -285,6 +294,8 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                 rows.append(row)
                 result = measure(path, work, details, info, timeout, min_saving,
                                  sample_seconds if sample else None)
+                if not show_paths:
+                    result['reason'] = without_paths(result['reason'], *private)
                 row.update(result)
                 reasons[result['reason']] += 1
                 if result['reason'] in ('verified', 'verified-below-threshold'):
@@ -297,6 +308,8 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
             except (Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
                 why = str(exc) if isinstance(exc, Refused) else \
                     f'io-or-codec-failure:{type(exc).__name__}:{exc}'
+                if not show_paths:
+                    why = without_paths(why, *private)
                 reasons[why] += 1
                 if row is not None and 'reason' not in row:
                     row['reason'] = why
