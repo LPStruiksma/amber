@@ -157,11 +157,15 @@ class VideoBatchCanaryTests(unittest.TestCase):
             vbc.run(fake)
         self.assertEqual(str(caught.exception), 'not_a_canary_workspace')
 
-        shutil.copy(self.ws / 'ordinary.mp4', self.ws / 'stranger.mp4')
-        stranger = sha(self.ws / 'stranger.mp4')
+        # Includes sample.mp4, the name the preview's own cleanup uses (Codex finding on #57).
+        strangers = {}
+        for name in ('sample.mp4', 'stranger.mp4'):
+            shutil.copy(self.ws / 'ordinary.mp4', self.ws / name)
+            strangers[name] = sha(self.ws / name)
         report = vbc.run(self.ws, min_free_bytes=0)
-        self.assertEqual(report['unknown_lineage'], ['stranger.mp4'])
-        self.assertEqual(sha(self.ws / 'stranger.mp4'), stranger)
+        self.assertEqual(report['unknown_lineage'], ['sample.mp4', 'stranger.mp4'])
+        self.assertEqual(report['committed_count'], 2)
+        self.assertEqual({n: sha(self.ws / n) for n in strangers}, strangers)
 
     def test_low_space_stops_before_any_change(self):
         before = snapshot(self.ws)

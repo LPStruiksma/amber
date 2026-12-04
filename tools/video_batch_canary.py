@@ -297,7 +297,10 @@ def prepare(root, journal, name, report, timeout):
     if report['interrupt'] == 'during_encode':
         os._exit(75)
     report['encoded_this_run'] += 1
-    result = vp.measure(source, root, details, info, timeout, MIN_SAVING, None, keep=cand)
+    # measure() cleans up work/sample.mp4: give it its own folder so no workspace file
+    # (e.g. an unknown-lineage sample.mp4) can be removed. The candidate stays next to the source.
+    with tempfile.TemporaryDirectory(prefix='amber-video-measure-') as work:
+        result = vp.measure(source, Path(work), details, info, timeout, MIN_SAVING, None, keep=cand)
     if result['reason'] != 'verified':
         row.update(state='rejected', reason=result['reason'], measured=result)
         save(root, journal)
