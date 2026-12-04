@@ -119,7 +119,7 @@ def sync_file(path):
 
 # ---------- old optimizer and single-process lock ---------------------------
 
-def old_optimizer_processes(patterns=OLD_OPTIMIZERS):
+def old_optimizer_processes(patterns=OLD_OPTIMIZERS, unreadable=None):
     found = []
     proc = Path('/proc')
     if not proc.is_dir():
@@ -129,7 +129,10 @@ def old_optimizer_processes(patterns=OLD_OPTIMIZERS):
             continue
         try:
             argv = (d/'cmdline').read_bytes().split(b'\0')
-        except OSError:
+        except OSError as exc:
+            # Process ended or belongs to another app; kept so the check is auditable.
+            if unreadable is not None:
+                unreadable.append(dict(pid=int(d.name), error=f'{type(exc).__name__}: {exc}'))
             continue
         text = ' '.join(a.decode('utf8', 'replace') for a in argv if a)
         # A running script: an argument whose file name is one of the old optimizers.
@@ -157,11 +160,14 @@ def held_old_locks(home):
 
 
 def check_old_optimizer(home, patterns=OLD_OPTIMIZERS):
-    running = old_optimizer_processes(patterns)
+    unreadable = []
+    running = old_optimizer_processes(patterns, unreadable)
     locks = held_old_locks(home)
     require(not running and not locks, 'old_optimizer_running', processes=running, held_locks=locks,
+            unreadable_processes=unreadable,
             fix='stop it first: bash ~/storage/downloads/stop_media_optimizer.sh, '
                 'or python photo_storage_optimizer_v7.py stop-watch')
+    return unreadable
 
 
 @contextmanager
@@ -371,7 +377,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
     require(interrupt in (None, 'after_preparing', 'before_rename', 'after_rename'), 'invalid_interrupt')
     base = adapter.load_baseline(archive, 'v7')
     require(shutil.which('cc') is not None, 'missing_compiler', fix='pkg install clang libjpeg-turbo')
-    check_old_optimizer(home, old_patterns)
+    unreadable_processes = check_old_optimizer(home, old_patterns)
     ai_dirs = [Path(p).absolute() for p in ai_folders]
     started = time.monotonic()
     with run_lock(state_dir), cached_helpers():
@@ -387,7 +393,8 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
                       replaced=0, would_replace=0, reclaimed_bytes=0, would_reclaim_bytes=0,
                       jpeg_bytes_checked=0, already_done_by_amber=0, already_checked_by_amber=0,
                       skip_reasons_from_earlier_runs={}, reasons={}, by_history={},
-                      failures=[], stop_reason='complete')
+                      failures=[], stop_reason='complete',
+                      unreadable_processes_during_old_optimizer_check=unreadable_processes)
 
         def tally(label, reason, saved=0):
             report['reasons'][reason] = report['reasons'].get(reason, 0)+1
@@ -442,7 +449,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, Refused):
                     raise
-                reason = str(exc) if isinstance(exc, codec.PreviewError) else 'io_or_codec_failure'
+                reason = str(exc) if isinstance(exc, codec.PreviewError) else f'{type(exc).__name__}: {exc}'
                 report['failures'].append(dict(path=str(path), reason=reason,
                                                error=f'{type(exc).__name__}: {exc}',
                                                trace=traceback.format_exc(), **process_output(exc)))
@@ -497,10 +504,12 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
         # min_mb=0: the size threshold was already applied when the file was selected.
         result = adapter.preview(archive, path, candidate, min_mb=0, jpeg_saving=ORDINARY_FLOOR,
                                  ai_folders=ai_dirs)
-    except BaseException:
+    except BaseException as exc:
         if os.path.lexists(candidate):
             os.unlink(candidate)
-        journal.write(dict(path=str(path), state='reset', reason='preview_raised'))
+        journal.write(dict(path=str(path), state='reset', reason='preview_raised',
+                           error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc(),
+                           **process_output(exc)))
         raise
     if result['status'] != 'candidate_created':
         journal.write(dict(path=str(path), state='skipped', reason=result['reason'], old=old,
@@ -517,7 +526,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     except BaseException as exc:
         os.unlink(candidate)
         journal.write(dict(path=str(path), state='reset', reason='candidate_setup_failed',
-                           error=f'{type(exc).__name__}: {exc}'))
+                           error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()))
         raise
     row = journal.write(dict(row, state='prepared', new=new))
     # Last checks immediately before the swap: full hash of the source, pixels, metadata, coefficients.
@@ -570,7 +579,8 @@ def main(argv=None):
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         traceback.print_exc(file=sys.stderr)
         print(json.dumps(dict(status='refused', reason=str(exc) if isinstance(exc, codec.PreviewError)
-                              else 'io_or_journal_failure', error_type=type(exc).__name__, error=str(exc)),
+                              else f'{type(exc).__name__}: {exc}', error_type=type(exc).__name__,
+                              error=str(exc), trace=traceback.format_exc(), **process_output(exc)),
                          indent=2, sort_keys=True))
         return 2
     print(json.dumps(report, indent=2, sort_keys=True))
