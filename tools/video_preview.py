@@ -37,13 +37,22 @@ class Refused(Exception):
 
 
 def run(cmd, timeout):
-    """Run a command; return (ok, full stderr or 'timeout after Ns')."""
+    """Run a command; return (ok, diagnostic, stdout).
+
+    On failure the diagnostic carries the exact exit status (negative = killed by that
+    signal) and the full stderr; on timeout it keeps whatever stderr/stdout was captured.
+    """
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                            timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False, f'timeout after {timeout}s', ''
-    return r.returncode == 0, (r.stderr or '').strip(), r.stdout
+    except subprocess.TimeoutExpired as exc:
+        text = lambda b: (b.decode(errors='replace') if isinstance(b, bytes) else b or '').strip()
+        return False, (f'timeout after {timeout}s; stderr: {text(exc.stderr)!r}; '
+                       f'stdout: {text(exc.stdout)!r}'), text(exc.stdout)
+    err = (r.stderr or '').strip()
+    if r.returncode:
+        return False, f'exit {r.returncode}; stderr: {err!r}', r.stdout
+    return True, err, r.stdout
 
 
 def ffprobe(path):

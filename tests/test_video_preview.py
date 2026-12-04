@@ -169,6 +169,15 @@ class VideoPreviewTests(unittest.TestCase):
                          ['ffprobe-failed: synthetic probe error'] * 2)
         self.assertEqual(report['totals']['verified_saved_bytes'], 0)
 
+    def test_run_keeps_exit_status_and_timeout_output(self):
+        ok, err, _ = vp.run(['sh', '-c', 'echo partial >&2; exit 7'], 10)
+        self.assertEqual((ok, err), (False, "exit 7; stderr: 'partial'"))
+        ok, err, _ = vp.run(['sh', '-c', 'kill -9 $$'], 10)
+        self.assertEqual((ok, err), (False, "exit -9; stderr: ''"))
+        ok, err, _ = vp.run(['sh', '-c', 'echo early >&2; echo out; sleep 5'], 1)
+        self.assertFalse(ok)
+        self.assertEqual(err, "timeout after 1s; stderr: 'early'; stdout: 'out'")
+
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
         with patch('sys.stderr', err), patch('sys.stdout', out):
