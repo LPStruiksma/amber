@@ -306,6 +306,10 @@ class PhotoBatchUnitTests(unittest.TestCase):
     def test_floors_match_owner_decision(self):
         self.assertEqual((b.ORDINARY_FLOOR, b.AI_FLOOR), (0.05, 0.03))
 
+    def test_all_sizes_by_default_owner_decision(self):
+        import inspect
+        self.assertEqual(inspect.signature(b.run).parameters['min_mb'].default, 0.0)
+
     def test_journal_last_record_wins_and_torn_tail_dropped(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name)/'j.jsonl'

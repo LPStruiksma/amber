@@ -402,7 +402,7 @@ def commit(journal, row, source):
 
 # ---------- main loop -------------------------------------------------------
 
-def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, ai_folders=(),
+def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, ai_folders=(),
         limit=0, min_free_bytes=256*MIB, old_patterns=OLD_OPTIMIZERS, interrupt=None):
     home = Path(home or Path.home())
     state_dir = Path(state_dir or home/'.local/share/amber')
@@ -600,7 +600,9 @@ def main(argv=None):
     parser.add_argument('folder', help='photo folder to shrink, e.g. /storage/emulated/0/DCIM/Camera')
     parser.add_argument('--apply', action='store_true', help='really replace photos (default: dry run)')
     parser.add_argument('--limit', type=int, default=0, help='stop after this many JPEGs (0 = no limit)')
-    parser.add_argument('--min-mb', type=float, default=6.0, help='V7 size threshold for ordinary photos')
+    # Owner decision 2026-12-04 (amber#48): lossless shrinking covers all sizes; V7's 6 MB rule
+    # was for its lossy re-encode. --min-mb 6 restores it.
+    parser.add_argument('--min-mb', type=float, default=0.0, help='minimum size in MB for ordinary photos (default: all sizes)')
     parser.add_argument('--ai-folder', action='append', default=[])
     parser.add_argument('--min-free-bytes', type=int, default=256*MIB)
     parser.add_argument('--state-dir', help='journal and lock folder (default ~/.local/share/amber)')
