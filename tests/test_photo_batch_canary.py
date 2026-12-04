@@ -108,6 +108,17 @@ class BatchCanaryTests(unittest.TestCase):
         self.assertEqual((self.root/'journal.next').read_text(), 'interrupted journal write')
         self.assertEqual((self.root/'ordinary.jpg').read_bytes(), self.before['ordinary.jpg'])
 
+    def test_raw_exception_text_survives(self):
+        (self.root/'batch.lock').unlink()
+        p = subprocess.run([sys.executable, str(Path(c.__file__).absolute()), 'recover', str(self.root)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2, p.stdout+p.stderr)
+        report = json.loads(p.stdout)
+        self.assertEqual(report['reason'], 'io_or_journal_failure')
+        self.assertEqual(report['error_type'], 'FileNotFoundError')
+        self.assertIn('batch.lock', report['error'])
+        self.assertIn('FileNotFoundError', p.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

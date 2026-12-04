@@ -10,7 +10,9 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import traceback
 
 from PIL import Image
 
@@ -265,9 +267,15 @@ def main():
                   run(args.baseline, args.workspace, min_free_bytes=args.min_free_bytes,
                       interrupt=args.interrupt))
         print(json.dumps(report, sort_keys=True))
+    except codec.PreviewError as exc:
+        print(json.dumps(dict(status='blocked', reason=str(exc), replacement_authorized=False)))
+        return 2
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        print(json.dumps(dict(status='blocked', reason=str(exc) if isinstance(exc, codec.PreviewError)
-                              else 'io_or_journal_failure', replacement_authorized=False)))
+        # Keep the full raw record: type, exact text and traceback (local output only).
+        traceback.print_exc(file=sys.stderr)
+        print(json.dumps(dict(status='blocked', reason='io_or_journal_failure',
+                              error_type=type(exc).__name__, error=str(exc),
+                              replacement_authorized=False)))
         return 2
     return 0
 
