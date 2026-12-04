@@ -74,6 +74,14 @@ def rotation(stream):
     return 0
 
 
+def display_matrix(stream):
+    """The raw Display Matrix side data text (None if the stream has none)."""
+    for side in stream.get('side_data_list') or []:
+        if side.get('side_data_type') == 'Display Matrix':
+            return side.get('displaymatrix') or repr(side)
+    return None
+
+
 def fps(stream):
     num, _, den = (stream.get('avg_frame_rate') or '0/1').partition('/')
     try:
@@ -114,7 +122,9 @@ def eligibility(path, size, min_bytes, probe=ffprobe):
         return None, 'non-square-pixels:' + str(v.get('sample_aspect_ratio'))
     if v.get('field_order') not in (None, 'unknown', 'progressive'):
         return None, 'interlaced:' + str(v.get('field_order'))
-    if side:
+    # Portrait phone videos are stored as landscape pixels plus a Display Matrix (#53):
+    # they are encoded without auto-rotation and the matrix must come through exactly.
+    if [s for s in side if s != 'Display Matrix'] or side.count('Display Matrix') > 1:
         return None, 'video-side-data:' + ','.join(side)
     if v.get('tags', {}).get('rotate'):
         return None, 'rotation-metadata:' + str(v['tags']['rotate'])
@@ -130,14 +140,21 @@ def eligibility(path, size, min_bytes, probe=ffprobe):
     if rate < 10 or rate > 60.1:
         return None, f"unusual-framerate:{rate:.3f} (avg_frame_rate={v.get('avg_frame_rate')!r})"
     return dict(duration=duration, size=size, fps=rate, audio=bool(a), video=v,
+                rotation=rotation(v) if display_matrix(v) is not None else None,
                 audio_stream=a[0] if a else None), 'eligible'
 
 
-def command(src, dest, seconds=None, start=None):
-    """The original optimizer's encode command, unchanged."""
+def command(src, dest, seconds=None, start=None, keep_rotation=False):
+    """The original optimizer's encode command, unchanged unless keep_rotation.
+
+    keep_rotation adds the input option -noautorotate, so a rotated (portrait) video keeps
+    its stored pixels and ffmpeg copies its display matrix instead of rotating the frames.
+    """
     c = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y']
     if start is not None:
         c += ['-ss', str(round(start, 3))]
+    if keep_rotation:
+        c += ['-noautorotate']
     c += ['-i', str(src), '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '0',
           '-map_chapters', '0', '-c:v', 'libx265', '-preset', 'medium', '-crf', '20',
           '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1', '-c:a', 'copy', '-movflags', '+faststart']
@@ -185,6 +202,8 @@ def verify(src, cand, details, timeout, probe=ffprobe):
                 f"{v.get('width')}x{v.get('height')}")
     if rotation(v) != rotation(src_v):
         return f'rotation-changed:{rotation(src_v)}->{rotation(v)}'
+    if display_matrix(v) != display_matrix(src_v):
+        return f'display-matrix-changed:{display_matrix(src_v)!r}->{display_matrix(v)!r}'
     for tag in COLOUR_TAGS:
         before, after = src_v.get(tag), v.get(tag)
         if before not in UNSET and after != before:
@@ -297,7 +316,8 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                 timeout = min(encode_timeout, remaining)
                 row = dict(index=counts['attempted'], input_bytes=info.st_size,
                            duration_s=round(details['duration'], 3),
-                           resolution=f"{details['video'].get('width')}x{details['video'].get('height')}")
+                           resolution=f"{details['video'].get('width')}x{details['video'].get('height')}",
+                           rotation=details['rotation'] or 0)
                 if show_paths:
                     row['path'] = str(path)
                 rows.append(row)
@@ -353,7 +373,8 @@ def measure(path, work, details, info, timeout, min_saving, sample_seconds):
             # Baseline shortcut: a centre sample predicts the full-size ratio.
             secs = min(sample_seconds, max(2, int(details['duration'] * .3)))
             start = max(0, (details['duration'] - secs) / 2)
-            ok, err, _ = run(command(path, test, secs, start), timeout)
+            ok, err, _ = run(command(path, test, secs, start,
+                                     keep_rotation=details['rotation'] is not None), timeout)
             if not ok or not test.exists():
                 return dict(reason='sample-encode-failed:' + (err if not ok else
                                                               f'exit 0 but no output file; stderr: {err!r}'))
@@ -363,7 +384,7 @@ def measure(path, work, details, info, timeout, min_saving, sample_seconds):
                 out['reason'] = f'sample-unlikely-to-save:{ratio:.3f}'
                 return out
         began = time.monotonic()
-        ok, err, _ = run(command(path, cand), timeout)
+        ok, err, _ = run(command(path, cand, keep_rotation=details['rotation'] is not None), timeout)
         out['encode_seconds'] = round(time.monotonic() - began, 1)
         if not ok or not cand.exists():
             out['reason'] = 'encode-failed:' + (err if not ok else
