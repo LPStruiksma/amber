@@ -192,6 +192,17 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertIsNone(clean['scratch_cleanup_error'])
         self.assertIsNone(clean['scratch_left_behind'])
 
+    def test_unparseable_probe_values_keep_raw_text(self):
+        def probe(rate, duration):
+            v = dict(codec_type='video', codec_name='h264', pix_fmt='yuv420p', width=320, height=240,
+                     avg_frame_rate=rate)
+            return lambda path: dict(streams=[v], format=dict(duration=duration))
+        mp4 = Path('x.mp4')
+        self.assertEqual(vp.eligibility(mp4, 1, 0, probe('30/1', None))[1],
+                         "duration-outside-range:0.0 (format.duration=None)")
+        self.assertEqual(vp.eligibility(mp4, 1, 0, probe('abc', '6'))[1],
+                         "unusual-framerate:0.000 (avg_frame_rate='abc')")
+
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
         with patch('sys.stderr', err), patch('sys.stdout', out):

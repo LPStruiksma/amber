@@ -122,12 +122,13 @@ def eligibility(path, size, min_bytes, probe=ffprobe):
         return None, 'audio-not-mp4-compatible:' + str(a[0].get('codec_name'))
     duration = float(data.get('format', {}).get('duration') or 0)
     if not 5 <= duration <= 7200:
-        return None, f'duration-outside-range:{duration}'
+        return None, (f'duration-outside-range:{duration}' if data.get('format', {}).get('duration')
+                      else f"duration-outside-range:{duration} (format.duration={data.get('format', {}).get('duration')!r})")
     if v.get('width', 0) < 320 or v.get('height', 0) < 240:
         return None, f"tiny-resolution:{v.get('width')}x{v.get('height')}"
     rate = fps(v)
     if rate < 10 or rate > 60.1:
-        return None, f'unusual-framerate:{rate:.3f}'
+        return None, f"unusual-framerate:{rate:.3f} (avg_frame_rate={v.get('avg_frame_rate')!r})"
     return dict(duration=duration, size=size, fps=rate, audio=bool(a), video=v,
                 audio_stream=a[0] if a else None), 'eligible'
 
@@ -197,7 +198,9 @@ def verify(src, cand, details, timeout, probe=ffprobe):
     before = stream_duration({'format': {'duration': details['duration']}}, src_v)
     after = stream_duration(data, v)
     if abs(after - before) > frame + 1e-6:
-        return f'duration-changed:{before:.6f}->{after:.6f}'
+        return (f'duration-changed:{before:.6f}->{after:.6f} (raw source stream/format '
+                f"{src_v.get('duration')!r}/{details['duration']!r}, candidate "
+                f"{v.get('duration')!r}/{data.get('format', {}).get('duration')!r})")
     if details['audio']:
         a = au[0]
         if a.get('codec_name') != details['audio_stream'].get('codec_name'):
@@ -233,13 +236,14 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
          scratch=None, show_paths=False, encode_timeout=3600):
     """Encode, verify, measure and delete candidates for up to max_videos eligible videos."""
     if not all(type(x) is int and x > 0 for x in (max_videos, max_bytes, max_seconds, encode_timeout)):
-        raise Refused('invalid_limit')
+        raise Refused(f'invalid_limit: max_videos={max_videos!r} max_bytes={max_bytes!r} '
+                      f'max_seconds={max_seconds!r} encode_timeout={encode_timeout!r} (positive ints)')
     for tool in ('ffmpeg', 'ffprobe'):
         if shutil.which(tool) is None:
             raise Refused('missing_dependency:' + tool + ' (Termux: pkg install ffmpeg)')
     root = Path(root).absolute()
     if not root.is_dir() or root.is_symlink() or root == Path('/'):
-        raise Refused('invalid_root:' + ('not a directory' if not root.is_dir() else 'symlink or /'))
+        raise Refused(f'invalid_root: {root} (is_dir={root.is_dir()}, is_symlink={root.is_symlink()})')
     parent = Path(scratch).absolute() if scratch else root
     started = time.monotonic()
     counts, formats, reasons = Counter(), Counter(), Counter()
@@ -340,7 +344,8 @@ def measure(path, work, details, info, timeout, min_saving, sample_seconds):
             start = max(0, (details['duration'] - secs) / 2)
             ok, err, _ = run(command(path, test, secs, start), timeout)
             if not ok or not test.exists():
-                return dict(reason='sample-encode-failed:' + err)
+                return dict(reason='sample-encode-failed:' + (err if not ok else
+                                                              f'exit 0 but no output file; stderr: {err!r}'))
             ratio = test.stat().st_size / secs * details['duration'] / info.st_size
             out['sample_projected_ratio'] = round(ratio, 3)
             if ratio > 1 - min_saving - 0.05:
@@ -350,7 +355,8 @@ def measure(path, work, details, info, timeout, min_saving, sample_seconds):
         ok, err, _ = run(command(path, cand), timeout)
         out['encode_seconds'] = round(time.monotonic() - began, 1)
         if not ok or not cand.exists():
-            out['reason'] = 'encode-failed:' + err
+            out['reason'] = 'encode-failed:' + (err if not ok else
+                                                f'exit 0 but no output file; stderr: {err!r}')
             return out
         if identity(path.stat(follow_symlinks=False)) != identity(info):
             out['reason'] = 'source-changed'
