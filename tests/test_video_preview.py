@@ -50,8 +50,11 @@ class VideoPreviewTests(unittest.TestCase):
         make(r / 'c_tenbit.mp4', vcodec=('-c:v', 'libx264', '-crf', '2', '-pix_fmt', 'yuv420p10le'))
         make(r / 'd_hevc.mp4', vcodec=('-c:v', 'libx265', '-crf', '20', '-tag:v', 'hvc1', '-x265-params', 'log-level=error'))
         make(r / 'e_short.mp4', seconds=2)
-        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-display_rotation', '90', '-i',
-                        str(r / 'a_good.mp4'), '-c', 'copy', str(r / 'f_rotated.mp4')], check=True)
+        for name, opts in (('f_rotated.mp4', ['-display_rotation', '90']),
+                           ('f_rot180.mp4', ['-display_rotation', '180']),
+                           ('f_rotflip.mp4', ['-display_rotation', '-90', '-display_hflip'])):
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', *opts, '-i', str(r / 'a_good.mp4'),
+                            '-c', 'copy', str(r / name)], check=True)
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(r / 'a_good.mp4'), '-c', 'copy',
                         str(r / 'g_clip.mov')], check=True)
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(r / 'a_good.mp4'), '-f', 'lavfi',
@@ -78,18 +81,18 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertEqual(tree(self.root), before)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), sorted(
             ['a_good.mp4', 'b_silent.mp4', 'c_tenbit.mp4', 'd_hevc.mp4', 'e_short.mp4',
-             'f_rotated.mp4', 'g_clip.mov', 'h_two_audio.mp4', 'cache', 'notes.txt']))
+             'f_rot180.mp4', 'f_rotated.mp4', 'f_rotflip.mp4', 'g_clip.mov', 'h_two_audio.mp4', 'cache', 'notes.txt']))
         self.assertTrue(report['scratch_removed'])
         self.assertTrue(report['scratch_same_volume'])
-        self.assertEqual(report['attempted'], 2)
-        self.assertEqual(report['reasons']['verified'], 2)
+        self.assertEqual(report['attempted'], 5)
+        self.assertEqual(report['reasons']['verified'], 5)
         for row in report['videos']:
             self.assertEqual(row['reason'], 'verified')
             self.assertEqual(row['saved_bytes'], row['input_bytes'] - row['candidate_bytes'])
             self.assertGreater(row['saved_percent'], 25)
             self.assertNotIn('path', row)
         t = report['totals']
-        self.assertEqual(t['baseline_count'], 2)
+        self.assertEqual(t['baseline_count'], 5)
         self.assertEqual(t['verified_saved_bytes'], sum(r['saved_bytes'] for r in report['videos']))
         self.assertNotIn(str(self.root), json.dumps(report))
         self.assertEqual(report['actual_reclaimed_bytes'], 0)
@@ -100,7 +103,6 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertEqual(reasons['not-h264:hevc'], 1)
         self.assertEqual(reasons['duration-outside-range:2.0'], 1)
         self.assertEqual(reasons['container-not-supported:.mov'], 1)
-        self.assertEqual(reasons['video-side-data:Display Matrix'], 1)
         self.assertEqual(reasons['complex-streams:audio:aac,audio:aac,video:h264'], 1)
         self.assertNotIn('hidden', json.dumps(reasons))
 
@@ -116,7 +118,7 @@ class VideoPreviewTests(unittest.TestCase):
 
     def test_baseline_threshold_and_sample_shortcut(self):
         report = self.scan(min_saving=0.99)
-        self.assertEqual(report['reasons']['verified-below-threshold'], 2)
+        self.assertEqual(report['reasons']['verified-below-threshold'], 5)
         self.assertEqual(report['totals']['baseline_count'], 0)
         self.assertGreater(report['totals']['verified_saved_bytes'], 0)
         sampled = self.scan(sample=True, min_saving=0.99)
@@ -125,8 +127,8 @@ class VideoPreviewTests(unittest.TestCase):
     def test_bad_candidate_is_rejected_with_reason(self):
         real = vp.command
 
-        def scaled(src, dest, seconds=None, start=None):
-            c = real(src, dest, seconds, start)
+        def scaled(src, dest, seconds=None, start=None, **kw):
+            c = real(src, dest, seconds, start, **kw)
             return c[:c.index('-c:v')] + ['-vf', 'scale=160:120'] + c[c.index('-c:v'):]
         with patch.object(vp, 'command', scaled):
             report = self.scan(max_videos=1)
@@ -136,8 +138,8 @@ class VideoPreviewTests(unittest.TestCase):
     def test_audio_must_be_bit_exact(self):
         real = vp.command
 
-        def reencoded(src, dest, seconds=None, start=None):
-            c = real(src, dest, seconds, start)
+        def reencoded(src, dest, seconds=None, start=None, **kw):
+            c = real(src, dest, seconds, start, **kw)
             i = c.index('-c:a')
             return c[:i] + ['-c:a', 'aac', '-b:a', '64k'] + c[i + 2:]
         with patch.object(vp, 'command', reencoded):
@@ -166,7 +168,7 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertEqual(code, 0)
         report = json.loads(out.getvalue())
         self.assertEqual([r['reason'] for r in report['videos']],
-                         ['ffprobe-failed: synthetic probe error'] * 2)
+                         ['ffprobe-failed: synthetic probe error'] * 3)
         self.assertEqual(report['totals']['verified_saved_bytes'], 0)
 
     def test_run_keeps_exit_status_and_timeout_output(self):
@@ -219,8 +221,50 @@ class VideoPreviewTests(unittest.TestCase):
         msg = f"PermissionError: [Errno 13] Permission denied: '{locked}'"
         self.assertEqual(report['unreadable_folders'], [dict(error=msg, errno=13, folder=str(locked))])
         self.assertEqual(report['reasons']['folder-read-failure:' + msg], 1)
-        self.assertEqual(report['reasons']['verified'], 2)
+        self.assertEqual(report['reasons']['verified'], 5)
         self.assertEqual(self.scan()['unreadable_folders'], [])
+
+    def test_portrait_videos_keep_their_display_matrix(self):
+        report = self.scan()
+        rows = {r['index']: r for r in report['videos']}
+        self.assertEqual(sorted(r['rotation'] for r in rows.values()), [0, 0, 90, 180, 270])
+        for row in rows.values():
+            self.assertEqual(row['reason'], 'verified')
+            self.assertEqual(row['resolution'], '320x240')
+        # The pixels are never rotated: ffmpeg with -noautorotate copies the matrix as is.
+        self.assertIn('-noautorotate', vp.command('a', 'b', keep_rotation=True))
+        self.assertNotIn('-noautorotate', vp.command('a', 'b'))
+
+    def test_portrait_without_noautorotate_is_refused(self):
+        real = vp.command
+
+        def autorotating(src, dest, seconds=None, start=None, keep_rotation=False):
+            return real(src, dest, seconds, start)
+        with patch.object(vp, 'command', autorotating):
+            report = self.scan(show_paths=True)
+        by_name = {Path(r['path']).name: r['reason'] for r in report['videos']}
+        self.assertEqual(by_name['f_rotated.mp4'], 'verify-failed:resolution-changed:320x240->240x320')
+        self.assertEqual(by_name['f_rot180.mp4'], 'verify-failed:rotation-changed:180->0')
+        self.assertEqual(by_name['a_good.mp4'], 'verified')
+
+    def test_changed_display_matrix_is_refused(self):
+        src_v = dict(codec_type='video', codec_name='h264', width=320, height=240, pix_fmt='yuv420p',
+                     duration='6.0', side_data_list=[dict(side_data_type='Display Matrix',
+                                                          displaymatrix='A', rotation=90)])
+        cand_v = dict(src_v, codec_name='hevc', side_data_list=[dict(side_data_type='Display Matrix',
+                                                                     displaymatrix='B', rotation=90)])
+        details = dict(audio=False, video=src_v, fps=30.0, duration=6.0)
+        why = vp.verify(Path('src.mp4'), Path('cand.mp4'), details, 10,
+                        probe=lambda p: dict(streams=[cand_v], format=dict(duration='6.0')))
+        self.assertEqual(why, "display-matrix-changed:'A'->'B'")
+
+    def test_other_side_data_still_refused(self):
+        v = dict(codec_type='video', codec_name='h264', pix_fmt='yuv420p', width=320, height=240,
+                 avg_frame_rate='30/1', side_data_list=[dict(side_data_type='Display Matrix'),
+                                                        dict(side_data_type='Spherical Mapping')])
+        probe = lambda p: dict(streams=[v], format=dict(duration='6'))
+        self.assertEqual(vp.eligibility(Path('x.mp4'), 1, 0, probe)[1],
+                         'video-side-data:Display Matrix,Spherical Mapping')
 
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
