@@ -363,9 +363,14 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
         actual_reclaimed_bytes=0, originals_modified=False)
 
 
-def measure(path, work, details, info, timeout, min_saving, sample_seconds):
-    """Encode one candidate in work/, verify it, return sizes and the reason. Always deletes it."""
-    cand = work / 'candidate.mp4'
+def measure(path, work, details, info, timeout, min_saving, sample_seconds, keep=None):
+    """Encode one candidate in work/, verify it, return sizes and the reason.
+
+    The preview never passes keep, so its candidate is always deleted. A replacement
+    step passes keep=<candidate path>: that file is kept only when the result is
+    'verified' (the caller then owns it) and deleted on every other outcome.
+    """
+    cand = keep or work / 'candidate.mp4'
     test = work / 'sample.mp4'
     out = {}
     try:
@@ -408,7 +413,7 @@ def measure(path, work, details, info, timeout, min_saving, sample_seconds):
         return out
     finally:
         for f in (cand, test):
-            if f.exists():
+            if f.exists() and not (f == keep and out.get('reason') == 'verified'):
                 f.unlink()
 
 
