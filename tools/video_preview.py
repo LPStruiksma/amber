@@ -250,6 +250,7 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                 stop = 'time_limit'
                 break
             counts['files'] += 1
+            row = None
             formats[path.suffix.lower()] += 1
             try:
                 info = path.stat(follow_symlinks=False)
@@ -293,10 +294,12 @@ def scan(root, *, max_videos=3, max_bytes=1024 * MIB, max_seconds=1800, min_mb=2
                     if result['reason'] == 'verified':
                         totals['baseline_count'] += 1
                         totals['baseline_saved_bytes'] += result['saved_bytes']
-            except Refused as exc:
-                reasons[str(exc)] += 1
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                reasons[f'io-or-codec-failure:{type(exc).__name__}:{exc}'] += 1
+            except (Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
+                why = str(exc) if isinstance(exc, Refused) else \
+                    f'io-or-codec-failure:{type(exc).__name__}:{exc}'
+                reasons[why] += 1
+                if row is not None and 'reason' not in row:
+                    row['reason'] = why
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return dict(

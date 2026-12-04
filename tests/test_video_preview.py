@@ -157,6 +157,18 @@ class VideoPreviewTests(unittest.TestCase):
         self.assertEqual(report['videos'][0]['reason'], 'source-changed')
         self.assertEqual(report['totals']['verified_saved_bytes'], 0)
 
+    def test_failure_inside_measurement_keeps_row_reason(self):
+        def broken(*args, **kw):
+            raise vp.Refused('ffprobe-failed: synthetic probe error')
+        err, out = io.StringIO(), io.StringIO()
+        with patch.object(vp, 'verify', broken), patch('sys.stderr', err), patch('sys.stdout', out):
+            code = vp.main([str(self.root), '--min-mb', '0', '--min-free-bytes', '0', '--no-sample'])
+        self.assertEqual(code, 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual([r['reason'] for r in report['videos']],
+                         ['ffprobe-failed: synthetic probe error'] * 2)
+        self.assertEqual(report['totals']['verified_saved_bytes'], 0)
+
     def test_cli_prints_table_and_json(self):
         err, out = io.StringIO(), io.StringIO()
         with patch('sys.stderr', err), patch('sys.stdout', out):
