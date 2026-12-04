@@ -140,6 +140,9 @@ class PhotoBatchTests(unittest.TestCase):
             stream.write(b'{"path": "torn')
         report = self.cli('--apply')
         self.assertEqual(report['recovered']['finished'], 1)
+        torn = report['recovered']['torn_journal_tail']
+        self.assertEqual(torn['raw'], '{"path": "torn')
+        self.assertEqual(Path(torn['saved_at']).read_bytes(), b'{"path": "torn')
         self.assertEqual(report['total_reclaimed_by_amber_bytes'],
                          sum(len(raw)-(self.folder/n).stat().st_size for n, raw in self.files.items()))
 

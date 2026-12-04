@@ -192,6 +192,7 @@ class Journal:
         self.rows = {}
         self.total_saved = 0  # every committed record ever written, not only the latest per path
         self.torn_tail = None
+        self.torn_saved_at = None
         if path.exists():
             raw = path.read_bytes()
             lines = raw.split(b'\n')
@@ -203,11 +204,19 @@ class Journal:
                     record = json.loads(line)
                 except ValueError:
                     require(number == len(lines), 'journal_corrupt', line=number, path=str(path))
-                    self.torn_tail = line.decode('utf8', 'replace')
+                    self.torn_tail = line
                     continue
                 good.append(line)
                 self._load(record)
             if self.torn_tail is not None:
+                # Keep the raw torn bytes durably for diagnosis before repairing.
+                saved = path.with_name(f'{path.name}.torn-{time.strftime("%Y%m%dT%H%M%S")}-{os.getpid()}')
+                with saved.open('xb') as stream:
+                    stream.write(self.torn_tail)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                sync_directory(path.parent)
+                self.torn_saved_at = str(saved)
                 # Rewrite without the torn line (all earlier lines kept) so appends stay parseable.
                 tmp = path.with_suffix('.rewrite')
                 tmp.write_bytes(b''.join(line+b'\n' for line in good))
@@ -368,6 +377,9 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
     with run_lock(state_dir), cached_helpers():
         journal = Journal(state_dir/'photo_journal.jsonl')
         recovered = recover(journal)
+        if journal.torn_tail is not None:
+            recovered['torn_journal_tail'] = dict(saved_at=journal.torn_saved_at,
+                                                  raw=journal.torn_tail.decode('utf8', 'replace'))
         history, history_note = open_history(home/V7_DB)
         report = dict(mode='apply' if apply else 'dry_run', folder=str(folder),
                       floors=dict(ordinary_percent=ORDINARY_FLOOR*100, ai_percent=AI_FLOOR*100),
