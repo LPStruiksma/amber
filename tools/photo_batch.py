@@ -193,8 +193,10 @@ class Journal:
     became durable, and recovery handles the state before it.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, read_only=False):
         self.path = path
+        self.read_only = read_only  # dry run: never repair or append
+        self.broken = None
         self.rows = {}
         self.total_saved = 0  # every committed record ever written, not only the latest per path
         self.torn_tail = None
@@ -214,7 +216,9 @@ class Journal:
                     continue
                 good.append(line)
                 self._load(record)
-            if self.torn_tail is not None:
+            if read_only:
+                pass
+            elif self.torn_tail is not None:
                 # Keep the raw torn bytes durably for diagnosis before repairing.
                 saved = path.with_name(f'{path.name}.torn-{time.strftime("%Y%m%dT%H%M%S")}-{os.getpid()}')
                 with saved.open('xb') as stream:
@@ -239,10 +243,35 @@ class Journal:
             self.total_saved += record.get('saved_bytes', 0)
 
     def _append(self, data):
+        """Append all of data durably, or raise with the journal rolled back.
+
+        A short or failed write (e.g. storage full) is truncated back to the
+        previous end, and the journal refuses further appends this run, so no
+        state advances and no rename follows an incomplete record.
+        """
+        require(not self.read_only, 'journal_read_only')
+        require(self.broken is None, 'journal_write_failed', **(self.broken or {}))
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, data)
-            os.fsync(fd)
+            start = os.fstat(fd).st_size
+            try:
+                rest = memoryview(data)
+                while rest:
+                    n = os.write(fd, rest)
+                    if n <= 0:
+                        raise OSError(errno.EIO, f'os.write wrote {n} of {len(rest)} bytes')
+                    rest = rest[n:]
+                os.fsync(fd)
+            except OSError as exc:
+                detail = dict(journal=str(self.path), error=f'{type(exc).__name__}: {exc}',
+                              trace=traceback.format_exc(), record=data.decode('utf8', 'replace'))
+                try:
+                    os.ftruncate(fd, start)
+                    os.fsync(fd)
+                except OSError as undo:
+                    detail['rollback_error'] = f'{type(undo).__name__}: {undo}'
+                self.broken = detail
+                raise Refused('journal_write_failed', **detail) from exc
         finally:
             os.close(fd)
 
@@ -350,6 +379,14 @@ def recover(journal):
     return outcome
 
 
+def pending_recovery(journal):
+    """Dry run: list what --apply would recover, touching nothing."""
+    pending = [dict(path=p, state=r['state'], candidate=r.get('candidate'))
+               for p, r in journal.rows.items() if r['state'] in ('preparing', 'prepared')]
+    return dict(finished=0, reset=0, abandoned=[], pending=pending,
+                note='an earlier --apply run was interrupted; the next --apply run finishes it' if pending else None)
+
+
 def commit(journal, row, source):
     os.utime(source, ns=(row['atime_ns'], row['old']['stat'][4]))
     sync_file(source)
@@ -381,8 +418,9 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
     ai_dirs = [Path(p).absolute() for p in ai_folders]
     started = time.monotonic()
     with run_lock(state_dir), cached_helpers():
-        journal = Journal(state_dir/'photo_journal.jsonl')
-        recovered = recover(journal)
+        journal = Journal(state_dir/'photo_journal.jsonl', read_only=not apply)
+        # Recovery writes (removes candidates, finishes renames): only with --apply.
+        recovered = recover(journal) if apply else pending_recovery(journal)
         if journal.torn_tail is not None:
             recovered['torn_journal_tail'] = dict(saved_at=journal.torn_saved_at,
                                                   raw=journal.torn_tail.decode('utf8', 'replace'))

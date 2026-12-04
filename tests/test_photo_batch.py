@@ -225,6 +225,76 @@ class PhotoBatchTests(unittest.TestCase):
         self.assertEqual(report['replaced'], 2)
         self.assertFalse(list(self.folder.rglob('.amber-candidate-*')))
 
+    def short_write_on(self, state):
+        """Half of the first journal record in `state` is written, then the disk is full."""
+        import errno
+        real, hit = os.write, []
+
+        def fake(fd, data):
+            if len(hit) == 1:
+                hit.append(2)
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            if not hit and f'"state": "{state}"'.encode() in bytes(data):
+                hit.append(1)
+                return real(fd, bytes(data)[:len(data)//2])
+            return real(fd, data)
+        return fake
+
+    def journal_is_clean(self):
+        raw = (self.home/'.local/share/amber/photo_journal.jsonl').read_bytes()
+        self.assertTrue(raw.endswith(b'\n'))
+        for line in raw.splitlines():
+            json.loads(line)
+
+    def test_short_write_of_prepared_record_stops_before_rename(self):
+        from unittest import mock
+        with mock.patch.object(b.os, 'write', self.short_write_on('prepared')):
+            with self.assertRaises(b.Refused) as caught:
+                b.run(self.archive, self.folder, apply=True, home=self.home, min_mb=0, min_free_bytes=0)
+        self.assertEqual(str(caught.exception), 'journal_write_failed')
+        self.assertIn('No space left on device', caught.exception.detail['error'])
+        self.journal_is_clean()
+        for name, raw in self.files.items():
+            self.assertEqual((self.folder/name).read_bytes(), raw)
+        before = self.sizes()
+        report = self.cli('--apply')
+        self.assertEqual((report['recovered']['reset'], report['replaced']), (1, 3))
+        self.assertEqual(report['total_reclaimed_by_amber_bytes'],
+                         sum(before[n]-(self.folder/n).stat().st_size for n in self.files))
+        self.assertFalse(list(self.folder.rglob('.amber-candidate-*')))
+
+    def test_short_write_of_committed_record_is_finished_once(self):
+        from unittest import mock
+        before = self.sizes()
+        with mock.patch.object(b.os, 'write', self.short_write_on('committed')):
+            with self.assertRaises(b.Refused):
+                b.run(self.archive, self.folder, apply=True, home=self.home, min_mb=0, min_free_bytes=0)
+        self.journal_is_clean()
+        report = self.cli('--apply')
+        self.assertEqual(report['recovered']['finished'], 1)
+        self.assertEqual(report['total_reclaimed_by_amber_bytes'],
+                         sum(before[n]-(self.folder/n).stat().st_size for n in self.files))
+
+    def test_dry_run_after_interrupted_apply_elsewhere_writes_nothing(self):
+        other = self.folder.parent/'Other'
+        other.mkdir()
+        (other/'x.jpg').write_bytes(jpeg(9))
+        env = dict(os.environ, HOME=str(self.home))
+        p = subprocess.run([sys.executable, TOOL, '--baseline', self.archive, str(other), '--min-mb', '0',
+                            '--min-free-bytes', '0', '--apply', '--interrupt', 'after_rename'],
+                           capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 74, p.stdout+p.stderr)
+        journal = self.home/'.local/share/amber/photo_journal.jsonl'
+        snapshot = lambda: ({q: (q.read_bytes(), q.stat().st_mtime_ns, q.stat().st_atime_ns)
+                             for q in other.iterdir()}, journal.read_bytes())
+        before = snapshot()
+        report = self.cli()
+        self.assertEqual(snapshot(), before)
+        self.assertEqual([r['state'] for r in report['recovered']['pending']], ['prepared'])
+        self.assertEqual(report['recovered']['finished'], 0)
+        for name, raw in self.files.items():
+            self.assertEqual((self.folder/name).read_bytes(), raw)
+
     def test_limit(self):
         report = self.cli('--apply', '--limit', '1')
         self.assertEqual((report['jpeg_checked'], report['stop_reason']), (1, 'limit'))
@@ -271,6 +341,15 @@ class PhotoBatchUnitTests(unittest.TestCase):
     def test_failed_subprocess_output_kept(self):
         exc = subprocess.CalledProcessError(1, ['cc'], output=b'', stderr=b'jpeglib.h: No such file')
         self.assertEqual(b.process_output(exc), {'stderr': 'jpeglib.h: No such file'})
+
+    def test_short_os_write_is_completed(self):
+        from unittest import mock
+        real = os.write
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)/'j.jsonl'
+            with mock.patch.object(b.os, 'write', lambda fd, data: real(fd, bytes(data)[:3])):
+                b.Journal(path).write(dict(path='/x', state='prepared'))
+            self.assertEqual(b.Journal(path).rows['/x']['state'], 'prepared')
 
     def test_corrupt_middle_line_refused(self):
         with tempfile.TemporaryDirectory() as name:
