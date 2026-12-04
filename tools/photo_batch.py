@@ -190,9 +190,12 @@ class Journal:
     def __init__(self, path):
         self.path = path
         self.rows = {}
+        self.total_saved = 0  # every committed record ever written, not only the latest per path
         self.torn_tail = None
         if path.exists():
-            lines = path.read_bytes().split(b'\n')
+            raw = path.read_bytes()
+            lines = raw.split(b'\n')
+            good = []
             for number, line in enumerate(lines, 1):
                 if not line.strip():
                     continue
@@ -202,26 +205,36 @@ class Journal:
                     require(number == len(lines), 'journal_corrupt', line=number, path=str(path))
                     self.torn_tail = line.decode('utf8', 'replace')
                     continue
-                self.rows[record['path']] = record
-        if self.torn_tail is not None:
-            # Rewrite without the torn line so later appends stay parseable.
-            good = b''.join(json.dumps(r, sort_keys=True).encode()+b'\n' for r in self.rows.values())
-            tmp = path.with_suffix('.rewrite')
-            tmp.write_bytes(good)
-            sync_file(tmp)
-            os.replace(tmp, path)
-            sync_directory(path.parent)
+                good.append(line)
+                self._load(record)
+            if self.torn_tail is not None:
+                # Rewrite without the torn line (all earlier lines kept) so appends stay parseable.
+                tmp = path.with_suffix('.rewrite')
+                tmp.write_bytes(b''.join(line+b'\n' for line in good))
+                sync_file(tmp)
+                os.replace(tmp, path)
+                sync_directory(path.parent)
+            elif raw and not raw.endswith(b'\n'):
+                # A complete last record that lost its newline: terminate it before appending.
+                self._append(b'\n')
 
-    def write(self, record):
-        record = dict(record, at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
-        line = json.dumps(record, sort_keys=True).encode()+b'\n'
+    def _load(self, record):
+        self.rows[record['path']] = record
+        if record['state'] == 'committed':
+            self.total_saved += record.get('saved_bytes', 0)
+
+    def _append(self, data):
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, line)
+            os.write(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
-        self.rows[record['path']] = record
+
+    def write(self, record):
+        record = dict(record, at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+        self._append(json.dumps(record, sort_keys=True).encode()+b'\n')
+        self._load(record)
         return record
 
 
@@ -420,7 +433,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
                 reason = str(exc) if isinstance(exc, codec.PreviewError) else 'io_or_codec_failure'
                 report['failures'].append(dict(path=str(path), reason=reason,
                                                error=f'{type(exc).__name__}: {exc}',
-                                               trace=traceback.format_exc()))
+                                               trace=traceback.format_exc(), **process_output(exc)))
                 tally(label, reason)
                 continue
             reason, amount = saved
@@ -429,8 +442,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
                 key = ('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes')
                 report[key[0]] += 1
                 report[key[1]] += amount
-        report['total_reclaimed_by_amber_bytes'] = sum(
-            r.get('saved_bytes', 0) for r in journal.rows.values() if r['state'] == 'committed')
+        report['total_reclaimed_by_amber_bytes'] = journal.total_saved
         # Every occurrence, distinct by error text, with its count.
         seen = {}
         for e in DIR_FSYNC_ERRORS:
@@ -439,6 +451,16 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=6.0, 
         report['elapsed_seconds'] = round(time.monotonic()-started, 1)
         report['status'] = 'ok' if not report['failures'] else 'ok_with_failures'
         return report
+
+
+def process_output(exc):
+    """Captured stdout/stderr of a failed compiler or encoder run, in full."""
+    out = {}
+    for key in ('stdout', 'stderr'):
+        value = getattr(exc, key, None)
+        if value:
+            out[key] = value.decode('utf8', 'replace') if isinstance(value, bytes) else str(value)
+    return out
 
 
 def measure(archive, path, ai_dirs, min_mb):

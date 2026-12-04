@@ -224,7 +224,30 @@ class PhotoBatchUnitTests(unittest.TestCase):
             again = b.Journal(path)
             self.assertEqual(again.rows['/x']['state'], 'committed')
             self.assertNotIn('/y', again.rows)
-            self.assertEqual(len(path.read_bytes().splitlines()), 1)
+            self.assertEqual(len(path.read_bytes().splitlines()), 2)  # both good lines kept
+
+    def test_unterminated_last_record_is_terminated(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)/'j.jsonl'
+            path.write_bytes(b'{"path": "/x", "state": "preparing"}')
+            b.Journal(path).write(dict(path='/y', state='reset'))
+            again = b.Journal(path)
+            self.assertEqual((again.rows['/x']['state'], again.rows['/y']['state']), ('preparing', 'reset'))
+
+    def test_total_keeps_savings_when_path_processed_again(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)/'j.jsonl'
+            j = b.Journal(path)
+            j.write(dict(path='/x', state='committed', saved_bytes=7))
+            j.write(dict(path='/x', state='preparing'))
+            j.write(dict(path='/x', state='skipped', reason='no_savings'))
+            with path.open('ab') as stream:
+                stream.write(b'{"torn')
+            self.assertEqual(b.Journal(path).total_saved, 7)
+
+    def test_failed_subprocess_output_kept(self):
+        exc = subprocess.CalledProcessError(1, ['cc'], output=b'', stderr=b'jpeglib.h: No such file')
+        self.assertEqual(b.process_output(exc), {'stderr': 'jpeglib.h: No such file'})
 
     def test_corrupt_middle_line_refused(self):
         with tempfile.TemporaryDirectory() as name:
