@@ -79,7 +79,10 @@ class PhotoBatchTests(unittest.TestCase):
         self.assertEqual(report['reclaimed_bytes'], dry['would_reclaim_bytes'])
         self.assertEqual(report['total_reclaimed_by_amber_bytes'], actual)
         self.assertEqual(report['reasons']['no_savings'], 1)
-        self.assertEqual(report['reasons']['trailing-data-or-motion-photo'], 1)
+        # An unidentified trailer stays protected; both refusals are kept in the reason.
+        [motion] = [k for k in report['reasons'] if k.startswith('trailing-data-or-motion-photo')]
+        self.assertEqual(motion, 'trailing-data-or-motion-photo; trailer_path: unknown_trailer')
+        self.assertEqual(report['reasons'][motion], 1)
         for name in ('optimized.jpg', 'motion.jpg', 'notes.png'):
             self.assertEqual((self.folder/name).read_bytes(), self.files[name])
         for name in ('a.jpg', 'sub/b.jpg', 'upfoto_c.jpg'):
@@ -92,7 +95,7 @@ class PhotoBatchTests(unittest.TestCase):
         self.assertEqual((again['replaced'], again['reclaimed_bytes'], again['already_done_by_amber']), (0, 0, 3))
         self.assertEqual((again['jpeg_checked'], again['already_checked_by_amber']), (0, 2))
         self.assertEqual(again['skip_reasons_from_earlier_runs'],
-                         {'no_savings': 1, 'trailing-data-or-motion-photo': 1})
+                         {'no_savings': 1, motion: 1})
         self.assertEqual(again['total_reclaimed_by_amber_bytes'], actual)
         self.assertFalse(list(self.folder.rglob('.amber-candidate-*')))
 

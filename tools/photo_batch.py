@@ -33,9 +33,11 @@ import traceback
 
 try:
     from . import baseline_jpeg_preview as adapter
+    from . import photo_batch_trailer as trailer
     from .photo_opportunity import entries
 except ImportError:
     import baseline_jpeg_preview as adapter
+    import photo_batch_trailer as trailer
     from photo_opportunity import entries
 
 codec = adapter.codec
@@ -96,6 +98,7 @@ def same_file(a, b):
 
 
 DIR_FSYNC_ERRORS = []
+UNKNOWN_TRAILERS = []  # signatures of trailers the trailer path does not recognise
 
 
 def sync_directory(root):
@@ -483,7 +486,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
                 break
             try:
                 saved = (process(archive, journal, path, kind, label, ai_dirs, interrupt=interrupt) if apply else
-                         measure(archive, path, ai_dirs, min_mb))
+                         measure(archive, path, kind, ai_dirs, min_mb))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, Refused):
                     raise
@@ -505,6 +508,12 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
         for e in DIR_FSYNC_ERRORS:
             seen.setdefault(e['error'], dict(e, count=0))['count'] += 1
         report['directory_fsync_unsupported'] = list(seen.values())
+        groups = {}
+        for u in UNKNOWN_TRAILERS:
+            g = groups.setdefault(u['signature'], dict(signature=u['signature'], count=0, bytes=0))
+            g['count'] += 1
+            g['bytes'] += u['bytes']
+        report['unknown_trailer_signatures'] = sorted(groups.values(), key=lambda g: -g['count'])
         report['elapsed_seconds'] = round(time.monotonic()-started, 1)
         report['status'] = 'ok' if not report['failures'] else 'ok_with_failures'
         return report
@@ -520,14 +529,44 @@ def process_output(exc):
     return out
 
 
-def measure(archive, path, ai_dirs, min_mb):
+# Skip reasons where a trailer-preserving attempt cannot help: nothing structural refused it.
+NOT_STRUCTURAL = ('no_savings', 'savings_below_baseline_threshold', 'baseline_ineligible', 'source_changed')
+
+
+def comparator():
+    return codec.compile_helper('jpeg_compare', Path(tempfile.gettempdir()))
+
+
+def trailer_attempt(path, is_ai, refused_reason):
+    """Owner decision 2026-12-05: retry a structurally refused photo keeping its trailer.
+
+    Returns (reason, candidate bytes or None). The earlier refusal is kept in the
+    reason when the trailer path also refuses, so both causes stay visible.
+    """
+    original = codec.read_source(path)
+    try:
+        candidate, kind = trailer.build(original, comparator())
+    except codec.PreviewError as exc:
+        if getattr(exc, 'signature', None):
+            UNKNOWN_TRAILERS.append(dict(signature=exc.signature, bytes=len(original)))
+        return f'{refused_reason}; trailer_path: {exc}', None
+    floor = AI_FLOOR if is_ai else ORDINARY_FLOOR
+    if len(original) - len(candidate) < len(original)*floor:
+        return 'savings_below_floor', None
+    return f'lossless_kept_trailer:{kind}', candidate
+
+
+def measure(archive, path, kind, ai_dirs, min_mb):
     """Dry run: build the candidate in private scratch only, measure, discard."""
     with tempfile.TemporaryDirectory(prefix='amber-dry-') as name:
         result = adapter.preview(archive, path, Path(name)/'candidate.jpg', min_mb=min_mb,
                                  jpeg_saving=ORDINARY_FLOOR, ai_folders=ai_dirs)
-    if result['status'] != 'candidate_created':
+    if result['status'] == 'candidate_created':
+        return 'lossless', result['candidate_savings_bytes']
+    if result['reason'] in NOT_STRUCTURAL:
         return result['reason'], 0
-    return 'lossless', result['candidate_savings_bytes']
+    reason, candidate = trailer_attempt(path, kind[1], result['reason'])
+    return reason, (result['original_bytes'] - len(candidate)) if candidate else 0
 
 
 def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
@@ -549,6 +588,23 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc(),
                            **process_output(exc)))
         raise
+    method = 'lossless'
+    if result['status'] != 'candidate_created' and result['reason'] not in NOT_STRUCTURAL:
+        try:
+            method, data = trailer_attempt(path, kind[1], result['reason'])
+            if data is not None:
+                with candidate.open('xb') as stream:
+                    stream.write(data)
+                result = dict(status='candidate_created')
+            else:
+                result = dict(status='skipped', reason=method)
+        except BaseException as exc:
+            if os.path.lexists(candidate):
+                os.unlink(candidate)
+            journal.write(dict(path=str(path), state='reset', reason='trailer_attempt_raised',
+                               error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc(),
+                               **process_output(exc)))
+            raise
     if result['status'] != 'candidate_created':
         journal.write(dict(path=str(path), state='skipped', reason=result['reason'], old=old,
                            history=label))
@@ -566,14 +622,17 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
         journal.write(dict(path=str(path), state='reset', reason='candidate_setup_failed',
                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()))
         raise
-    row = journal.write(dict(row, state='prepared', new=new))
+    row = journal.write(dict(row, state='prepared', new=new, method=method))
     # Last checks immediately before the swap: full hash of the source, pixels, metadata, coefficients.
     try:
         source_bytes, cand_bytes = codec.read_source(path), codec.read_source(candidate)
         codec.require(hashlib.sha256(source_bytes).hexdigest() == old['sha256'] and
                       same_file(binding(path), old), 'source_changed_before_replace')
         codec.require(hashlib.sha256(cand_bytes).hexdigest() == new['sha256'], 'candidate_changed')
-        codec.validate_pair(source_bytes, cand_bytes)
+        if method == 'lossless':
+            codec.validate_pair(source_bytes, cand_bytes)
+        else:
+            trailer.verify(source_bytes, cand_bytes, comparator())
         floor = AI_FLOOR if kind[1] else ORDINARY_FLOOR
         codec.require(old['stat'][2]-new['stat'][2] >= old['stat'][2]*floor, 'savings_below_floor')
         # Validation takes a while: bind the source again (full hash) right before the swap.
@@ -591,7 +650,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     if interrupt == 'after_rename':
         os._exit(74)
     record = commit(journal, row, path)
-    return 'lossless', record['saved_bytes']
+    return method, record['saved_bytes']
 
 
 def main(argv=None):
