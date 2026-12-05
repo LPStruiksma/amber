@@ -92,7 +92,7 @@ def trailer_kind(segs, tail):
 
 def measure(root, limit=0):
     jpegtran = shutil.which('jpegtran')
-    codec.require(jpegtran is not None, 'missing_jpegtran (pkg install libjpeg-turbo)')
+    codec.require(jpegtran is not None, 'missing_jpegtran (Termux: pkg install libjpeg-turbo-progs)')
     started = time.monotonic()
     out = dict(files_seen=0, jpeg_measured=0, jpeg_bytes=0, by_trailer={}, refused=Counter(),
                errors=[], read_only=True)
