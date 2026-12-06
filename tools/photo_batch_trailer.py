@@ -224,13 +224,11 @@ def xmp_primary_length(raw, segs):
     (Item:Length, GCamera:MicroVideoOffset) and stay valid.
 
     Parsed as XML by namespace URI, so quoting, prefixes and attribute-vs-element form do not
-    matter. Returns None when no Primary item carries a length, else a refusal text. A packet
-    that mentions the Item namespace but does not parse is refused too.
+    matter. Returns None when no Primary item carries a length, else a refusal text. Any XMP
+    packet that does not parse is refused: what it says cannot be checked.
     """
     import xml.etree.ElementTree as ET
     for packet in xmp_packets(raw, segs):
-        if ITEM_NS.encode() not in packet:
-            continue
         start, stop = packet.find(b'<x:xmpmeta'), packet.rfind(b'</x:xmpmeta>')
         body = packet[start:stop+len(b'</x:xmpmeta>')] if 0 <= start < stop else packet
         try:

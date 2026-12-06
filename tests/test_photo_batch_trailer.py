@@ -141,7 +141,8 @@ class TrailerBuildTests(unittest.TestCase):
         self.assertTrue(str(caught.exception).startswith('mpf_primary_size_mismatch '))
 
     def test_metadata_alone_identifies_nothing(self):
-        xmp = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta Camera:MotionPhoto="0"/>'
+        xmp = (b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x="adobe:ns:meta/" '
+               b'xmlns:Camera="http://ns.google.com/photos/1.0/camera/" Camera:MotionPhoto="0"/>')
         raw = jpeg(11)
         i = raw.index(b'\xff\xdb')
         raw = raw[:i] + b'\xff\xe1' + struct.pack('>H', len(xmp)+2) + xmp + raw[i:]
@@ -208,7 +209,11 @@ class TrailerBuildTests(unittest.TestCase):
             with self.subTest(primary=primary), self.assertRaises(t.PreviewError) as caught:
                 t.build(with_xmp(jpeg(19), body) + video, self.cmp)
             self.assertTrue(str(caught.exception).startswith("xmp_primary_length length='12345' "))
-        broken = with_xmp(jpeg(19), b'<rdf:li><broken') + video
+        # Any XMP that does not parse is refused, whatever it mentions.
+        xmp = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><unclosed></x:xmpmeta>'
+        raw = jpeg(19)
+        i = raw.index(b'\xff\xdb')
+        broken = raw[:i] + b'\xff\xe1' + struct.pack('>H', len(xmp)+2) + xmp + raw[i:] + video
         with self.assertRaises(t.PreviewError) as caught:
             t.build(broken, self.cmp)
         self.assertTrue(str(caught.exception).startswith('xmp_unparsable '))
