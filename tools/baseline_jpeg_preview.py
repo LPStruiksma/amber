@@ -45,10 +45,11 @@ def load_baseline(archive, variant):
 
 
 def preview(archive, source, output, *, variant='v7', min_mb=6.0,
-            jpeg_saving=.20, ai_folders=(), allow_app13=False):
+            jpeg_saving=.20, ai_saving=.03, ai_folders=(), allow_app13=False):
     """Apply legacy classification and thresholds, but only lossless encoding."""
     codec.require(math.isfinite(min_mb) and min_mb >= 0 and
-                  math.isfinite(jpeg_saving) and 0 < jpeg_saving < 1, 'invalid_threshold')
+                  math.isfinite(jpeg_saving) and 0 <= jpeg_saving < 1 and
+                  math.isfinite(ai_saving) and 0 <= ai_saving < 1, 'invalid_threshold')
     base = load_baseline(archive, variant)
     source, output = Path(source), Path(output)
     original = codec.read_source(source)
@@ -60,7 +61,7 @@ def preview(archive, source, output, *, variant='v7', min_mb=6.0,
     if not classification or classification[0] != 'jpeg':
         return dict(report, status='skipped', reason='baseline_ineligible')
     _, is_ai = classification
-    required = .03 if is_ai else jpeg_saving
+    required = ai_saving if is_ai else jpeg_saving
     report['required_savings_percent'] = 100 * required
     with tempfile.TemporaryDirectory(prefix='amber-baseline-preview-') as name:
         scratch = Path(name)

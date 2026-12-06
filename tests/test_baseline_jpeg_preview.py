@@ -52,6 +52,23 @@ class BaselinePreviewTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertEqual(source.read_bytes(), protected)
 
+    def test_zero_floor_and_ai_threshold_owner_decision(self):
+        # Owner decision 2026-12-06 01:31Z "Drop the floor": jpeg_saving=0 and ai_saving=0 are valid.
+        source = self.root/'ordinary.jpg'
+        source.write_bytes(self.data)
+        report = adapter.preview(self.archive, source, self.root/'zero.jpg', min_mb=0, jpeg_saving=0)
+        self.assertEqual((report['status'], report['required_savings_percent']), ('candidate_created', 0))
+        self.assertGreater(report['candidate_savings_bytes'], 0)
+        ai = self.root/'upfoto_ai.jpg'
+        ai.write_bytes(self.data)
+        strict = adapter.preview(self.archive, ai, self.root/'ai-strict.jpg', min_mb=0, ai_saving=.99)
+        self.assertEqual(strict['reason'], 'savings_below_baseline_threshold')
+        loose = adapter.preview(self.archive, ai, self.root/'ai-zero.jpg', min_mb=0, ai_saving=0)
+        self.assertEqual(loose['status'], 'candidate_created')
+        for bad in (dict(jpeg_saving=-.01), dict(jpeg_saving=1), dict(ai_saving=-.01), dict(ai_saving=float('nan'))):
+            with self.subTest(bad=bad), self.assertRaises(adapter.codec.PreviewError):
+                adapter.preview(self.archive, source, self.root/'bad.jpg', min_mb=0, **bad)
+
     def test_preview_never_calls_legacy_worker_and_no_overwrite(self):
         source, output = self.root/'upfoto_original.jpg', self.root/'candidate.jpg'
         source.write_bytes(self.data)
