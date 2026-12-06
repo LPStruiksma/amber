@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -31,17 +32,23 @@ import tempfile
 import time
 import traceback
 
+from PIL import Image
+
 try:
     from . import baseline_jpeg_preview as adapter
+    from . import photo_batch_trailer as trailer
     from .photo_opportunity import entries
 except ImportError:
     import baseline_jpeg_preview as adapter
+    import photo_batch_trailer as trailer
     from photo_opportunity import entries
 
 codec = adapter.codec
 MIB = 1024 * 1024
 
 # Owner-approved floors (amber#48, 2026-12-04). Change only with an owner decision.
+# Skips recorded under other rules are checked again: a newer rule may now accept the photo.
+SKIP_RULES = 'trailer-v1'
 ORDINARY_FLOOR = 0.05
 AI_FLOOR = 0.03  # applied inside the baseline adapter for AI files; listed here for the report
 
@@ -96,6 +103,9 @@ def same_file(a, b):
 
 
 DIR_FSYNC_ERRORS = []
+UNKNOWN_TRAILERS = []  # signatures of trailers the trailer path does not recognise
+TRAILER_FALLBACKS = []  # (baseline refusal that sent a photo to the trailer path, outcome)
+TRAILER_DETAILS = []  # (refusal code, full refusal text) from the trailer path
 
 
 def sync_directory(root):
@@ -397,7 +407,8 @@ def commit(journal, row, source):
     saved = row['old']['stat'][2] - final['stat'][2]
     return journal.write(dict(path=str(source), state='committed', old=row['old'], new=row['new'],
                               final=final, saved_bytes=saved, kind=row.get('kind'),
-                              history=row.get('history')))
+                              history=row.get('history'), method=row.get('method'),
+                              baseline_refusal=row.get('baseline_refusal')))
 
 
 # ---------- main loop -------------------------------------------------------
@@ -417,6 +428,9 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
     unreadable_processes = check_old_optimizer(home, old_patterns)
     ai_dirs = [Path(p).absolute() for p in ai_folders]
     started = time.monotonic()
+    UNKNOWN_TRAILERS.clear()
+    TRAILER_FALLBACKS.clear()
+    TRAILER_DETAILS.clear()
     with run_lock(state_dir), cached_helpers():
         journal = Journal(state_dir/'photo_journal.jsonl', read_only=not apply)
         # Recovery writes (removes candidates, finishes renames): only with --apply.
@@ -467,7 +481,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
                 report['already_done_by_amber'] += 1
                 continue
             if (done and done['state'] == 'skipped' and done.get('old') and
-                    fields(info)[:5] == done['old']['stat'][:5]):
+                    done.get('rules') == SKIP_RULES and fields(info)[:5] == done['old']['stat'][:5]):
                 # Unchanged since AMBER last checked it: same answer, no need to re-encode.
                 report['already_checked_by_amber'] += 1
                 report['skip_reasons_from_earlier_runs'][done['reason']] = (
@@ -483,8 +497,9 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
                 break
             try:
                 saved = (process(archive, journal, path, kind, label, ai_dirs, interrupt=interrupt) if apply else
-                         measure(archive, path, ai_dirs, min_mb))
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                         measure(archive, path, kind, ai_dirs, min_mb))
+            except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError) as exc:
+                # Per-photo refusal (e.g. a 200 MP photo over Pillow's pixel limit); the run continues.
                 if isinstance(exc, Refused):
                     raise
                 reason = str(exc) if isinstance(exc, codec.PreviewError) else f'{type(exc).__name__}: {exc}'
@@ -505,6 +520,24 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
         for e in DIR_FSYNC_ERRORS:
             seen.setdefault(e['error'], dict(e, count=0))['count'] += 1
         report['directory_fsync_unsupported'] = list(seen.values())
+        groups = {}
+        for u in UNKNOWN_TRAILERS:
+            g = groups.setdefault(u['signature'], dict(signature=u['signature'], count=0, bytes=0))
+            g['count'] += 1
+            g['bytes'] += u['bytes']
+        report['unknown_trailer_signatures'] = sorted(groups.values(), key=lambda g: -g['count'])
+        fallbacks = {}
+        for refusal, outcome in TRAILER_FALLBACKS:
+            key = (refusal, outcome)
+            fallbacks.setdefault(key, dict(baseline_refusal=refusal, outcome=outcome, count=0))['count'] += 1
+        report['trailer_fallbacks'] = sorted(fallbacks.values(), key=lambda g: -g['count'])
+        # Every distinct full refusal text per code, with its count.
+        refusals = {}
+        for code, text in TRAILER_DETAILS:
+            g = refusals.setdefault(code, dict(code=code, count=0, texts={}))
+            g['count'] += 1
+            g['texts'][text] = g['texts'].get(text, 0) + 1
+        report['trailer_refusals'] = sorted(refusals.values(), key=lambda g: -g['count'])
         report['elapsed_seconds'] = round(time.monotonic()-started, 1)
         report['status'] = 'ok' if not report['failures'] else 'ok_with_failures'
         return report
@@ -520,14 +553,66 @@ def process_output(exc):
     return out
 
 
-def measure(archive, path, ai_dirs, min_mb):
+# Skip reasons where a trailer-preserving attempt cannot help: nothing structural refused it.
+NOT_STRUCTURAL = ('no_savings', 'savings_below_baseline_threshold', 'baseline_ineligible', 'source_changed')
+
+
+# Refusals caused by the device setup (a missing or failing tool), not by the photo. They
+# are journaled without SKIP_RULES, so the next run checks the photo again once fixed.
+ENVIRONMENT_REFUSALS = ('missing_jpegtran', 'jpegtran', 'coefficient_check_failed')
+
+
+def skip_rules(refusal_text):
+    code = re.match(r'[a-z_0-9]*', refusal_text or '').group()
+    return None if code in ENVIRONMENT_REFUSALS else SKIP_RULES
+
+
+def comparator():
+    return codec.compile_helper('jpeg_compare', Path(tempfile.gettempdir()))
+
+
+def trailer_attempt(path, is_ai, refused_reason):
+    """Owner decision 2026-12-05: retry a structurally refused photo keeping its trailer.
+
+    Returns (reason, candidate bytes or None). The baseline refusal that sent the photo
+    here is kept in every outcome: in the reason when the trailer path also refuses, and
+    in TRAILER_FALLBACKS (report) and the journal's baseline_refusal field when it succeeds.
+    """
+    original = codec.read_source(path)
+    try:
+        candidate, kind = trailer.build(original, comparator())
+    except codec.PreviewError as exc:
+        # Reason keys use the refusal code so the report groups; the full text (offsets,
+        # sizes, subprocess output) goes to the journal row and the report's trailer_refusals.
+        text = str(exc)
+        code = re.match(r'[a-z_0-9]*', text).group() or text
+        detail = dict(trailer_refusal=text)
+        if getattr(exc, 'signature', None):
+            UNKNOWN_TRAILERS.append(dict(signature=exc.signature, bytes=len(original)))
+            detail['trailer_signature'] = exc.signature
+        TRAILER_DETAILS.append((code, text))
+        outcome = f'trailer_path: {code}'
+        TRAILER_FALLBACKS.append((refused_reason, outcome))
+        return f'{refused_reason}; {outcome}', None, detail
+    floor = AI_FLOOR if is_ai else ORDINARY_FLOOR
+    if len(original) - len(candidate) < len(original)*floor:
+        TRAILER_FALLBACKS.append((refused_reason, 'trailer_path: savings_below_floor'))
+        return f'{refused_reason}; trailer_path: savings_below_floor', None, {}
+    TRAILER_FALLBACKS.append((refused_reason, f'lossless_kept_trailer:{kind}'))
+    return f'lossless_kept_trailer:{kind}', candidate, {}
+
+
+def measure(archive, path, kind, ai_dirs, min_mb):
     """Dry run: build the candidate in private scratch only, measure, discard."""
     with tempfile.TemporaryDirectory(prefix='amber-dry-') as name:
         result = adapter.preview(archive, path, Path(name)/'candidate.jpg', min_mb=min_mb,
                                  jpeg_saving=ORDINARY_FLOOR, ai_folders=ai_dirs)
-    if result['status'] != 'candidate_created':
+    if result['status'] == 'candidate_created':
+        return 'lossless', result['candidate_savings_bytes']
+    if result['reason'] in NOT_STRUCTURAL:
         return result['reason'], 0
-    return 'lossless', result['candidate_savings_bytes']
+    reason, candidate, _ = trailer_attempt(path, kind[1], result['reason'])
+    return reason, (result['original_bytes'] - len(candidate)) if candidate else 0
 
 
 def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
@@ -549,9 +634,28 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc(),
                            **process_output(exc)))
         raise
+    method, baseline_refusal, detail = 'lossless', None, {}
+    if result['status'] != 'candidate_created' and result['reason'] not in NOT_STRUCTURAL:
+        baseline_refusal = result['reason']
+        try:
+            method, data, detail = trailer_attempt(path, kind[1], result['reason'])
+            if data is not None:
+                with candidate.open('xb') as stream:
+                    stream.write(data)
+                result = dict(status='candidate_created')
+            else:
+                result = dict(status='skipped', reason=method)
+        except BaseException as exc:
+            if os.path.lexists(candidate):
+                os.unlink(candidate)
+            journal.write(dict(path=str(path), state='reset', reason='trailer_attempt_raised',
+                               error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc(),
+                               **process_output(exc)))
+            raise
     if result['status'] != 'candidate_created':
         journal.write(dict(path=str(path), state='skipped', reason=result['reason'], old=old,
-                           history=label))
+                           history=label, rules=skip_rules(detail.get('trailer_refusal')),
+                           baseline_refusal=baseline_refusal, **detail))
         return result['reason'], 0
     try:
         # Android shared storage refuses chmod but gives every file the same mode.
@@ -566,14 +670,17 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
         journal.write(dict(path=str(path), state='reset', reason='candidate_setup_failed',
                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()))
         raise
-    row = journal.write(dict(row, state='prepared', new=new))
+    row = journal.write(dict(row, state='prepared', new=new, method=method, baseline_refusal=baseline_refusal))
     # Last checks immediately before the swap: full hash of the source, pixels, metadata, coefficients.
     try:
         source_bytes, cand_bytes = codec.read_source(path), codec.read_source(candidate)
         codec.require(hashlib.sha256(source_bytes).hexdigest() == old['sha256'] and
                       same_file(binding(path), old), 'source_changed_before_replace')
         codec.require(hashlib.sha256(cand_bytes).hexdigest() == new['sha256'], 'candidate_changed')
-        codec.validate_pair(source_bytes, cand_bytes)
+        if method == 'lossless':
+            codec.validate_pair(source_bytes, cand_bytes)
+        else:
+            trailer.verify(source_bytes, cand_bytes, comparator())
         floor = AI_FLOOR if kind[1] else ORDINARY_FLOOR
         codec.require(old['stat'][2]-new['stat'][2] >= old['stat'][2]*floor, 'savings_below_floor')
         # Validation takes a while: bind the source again (full hash) right before the swap.
@@ -582,7 +689,8 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     except codec.PreviewError as exc:
         os.unlink(candidate)
         sync_directory(path.parent)
-        journal.write(dict(path=str(path), state='skipped', reason=str(exc), old=old, history=label))
+        journal.write(dict(path=str(path), state='skipped', reason=str(exc), old=old, history=label,
+                           rules=skip_rules(str(exc)), baseline_refusal=baseline_refusal))
         return str(exc), 0
     if interrupt == 'before_rename':
         os._exit(73)
@@ -591,7 +699,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     if interrupt == 'after_rename':
         os._exit(74)
     record = commit(journal, row, path)
-    return 'lossless', record['saved_bytes']
+    return method, record['saved_bytes']
 
 
 def main(argv=None):
