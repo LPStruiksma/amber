@@ -278,6 +278,20 @@ class TrailerApplyTests(unittest.TestCase):
         third = self.cli('--apply')
         self.assertEqual((third['jpeg_checked'], third['already_checked_by_amber']), (0, 1))
 
+    def test_missing_tool_refusal_is_retried_after_install(self):
+        from unittest import mock
+        real = shutil.which
+        with mock.patch.object(t.shutil, 'which', lambda name: None if name == 'jpegtran' else real(name)):
+            first = b.run(self.archive, self.folder, apply=True, home=self.home, min_mb=0, min_free_bytes=0)
+        self.assertEqual(first['replaced'], 0)
+        self.assertEqual(first['reasons']['trailing-data-or-motion-photo; trailer_path: missing_jpegtran'], 3)
+        rows = [json.loads(line) for line in
+                (self.home/'.local/share/amber/photo_journal.jsonl').read_text().splitlines()]
+        missing = [r for r in rows if r.get('trailer_refusal', '').startswith('missing_jpegtran')]
+        self.assertEqual([r['rules'] for r in missing], [None] * 3)
+        again = b.run(self.archive, self.folder, apply=True, home=self.home, min_mb=0, min_free_bytes=0)
+        self.assertEqual(again['replaced'], 3)
+
 
 @unittest.skipUnless(os.environ.get('AMBER_BASELINE_ZIP') and shutil.which('jpegtran'),
                      'local baseline archive and jpegtran required')
