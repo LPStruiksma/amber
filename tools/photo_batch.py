@@ -46,6 +46,8 @@ codec = adapter.codec
 MIB = 1024 * 1024
 
 # Owner-approved floors (amber#48, 2026-12-04). Change only with an owner decision.
+# Skips recorded under other rules are checked again: a newer rule may now accept the photo.
+SKIP_RULES = 'trailer-v1'
 ORDINARY_FLOOR = 0.05
 AI_FLOOR = 0.03  # applied inside the baseline adapter for AI files; listed here for the report
 
@@ -472,7 +474,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
                 report['already_done_by_amber'] += 1
                 continue
             if (done and done['state'] == 'skipped' and done.get('old') and
-                    fields(info)[:5] == done['old']['stat'][:5]):
+                    done.get('rules') == SKIP_RULES and fields(info)[:5] == done['old']['stat'][:5]):
                 # Unchanged since AMBER last checked it: same answer, no need to re-encode.
                 report['already_checked_by_amber'] += 1
                 report['skip_reasons_from_earlier_runs'][done['reason']] = (
@@ -610,7 +612,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
             raise
     if result['status'] != 'candidate_created':
         journal.write(dict(path=str(path), state='skipped', reason=result['reason'], old=old,
-                           history=label))
+                           history=label, rules=SKIP_RULES))
         return result['reason'], 0
     try:
         # Android shared storage refuses chmod but gives every file the same mode.
@@ -644,7 +646,8 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     except codec.PreviewError as exc:
         os.unlink(candidate)
         sync_directory(path.parent)
-        journal.write(dict(path=str(path), state='skipped', reason=str(exc), old=old, history=label))
+        journal.write(dict(path=str(path), state='skipped', reason=str(exc), old=old, history=label,
+                           rules=SKIP_RULES))
         return str(exc), 0
     if interrupt == 'before_rename':
         os._exit(73)

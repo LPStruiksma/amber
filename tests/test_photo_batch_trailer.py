@@ -159,6 +159,18 @@ class TrailerBuildTests(unittest.TestCase):
             t.build(jpeg(15) + sef_tail(offset=9999), self.cmp)
         self.assertTrue(str(caught.exception).startswith('sef_block_outside_trailer entry=0 type=0x0a01 offset=9999'))
 
+    def test_bytes_between_sef_blocks_are_not_covered(self):
+        block = b'known-block'
+        data = block + b'unidentified-extension'
+        tail = sef_tail(data=data, offset=len(data))
+        # Directory indexes only the first 11 bytes; the extension after it is not a block.
+        i = tail.index(b'SEFH') + 12
+        tail = tail[:i] + struct.pack('<HHII', 0, 0x0a01, len(data), len(block)) + tail[i+12:]
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(jpeg(16) + tail, self.cmp)
+        self.assertEqual(str(caught.exception), 'unknown_trailer')
+        self.assertIn(f'uncovered_at={len(block)} ', caught.exception.signature)
+
     def test_photo_without_trailer_refused(self):
         with self.assertRaises(t.PreviewError) as caught:
             t.build(jpeg(8), self.cmp)
@@ -230,6 +242,25 @@ class TrailerApplyTests(unittest.TestCase):
             new = (self.folder/n).read_bytes()
             self.assertGreater(t.verify(self.files[n], new, t.codec.compile_helper(
                 'jpeg_compare', Path(tempfile.mkdtemp()))), 0)
+
+    def test_skip_cached_under_older_rules_is_checked_again(self):
+        report = self.cli('--apply')
+        self.assertEqual(report['replaced'], 3)
+        journal = self.home/'.local/share/amber/photo_journal.jsonl'
+        # A skip written before the trailer path existed (no rules field) for an unchanged photo.
+        rows = [json.loads(line) for line in journal.read_text().splitlines()]
+        [mystery] = [r for r in rows if r['path'].endswith('mystery.jpg') and r['state'] == 'skipped']
+        self.assertEqual(mystery['rules'], b.SKIP_RULES)
+        stale = dict(mystery, reason='trailing-data-or-motion-photo')
+        del stale['rules']
+        with journal.open('a') as stream:
+            stream.write(json.dumps(stale) + '\n')
+        again = self.cli('--apply')
+        self.assertEqual((again['jpeg_checked'], again['already_checked_by_amber'], again['already_done_by_amber']),
+                         (1, 0, 3))
+        self.assertEqual(again['reasons'], {'trailing-data-or-motion-photo; trailer_path: unknown_trailer': 1})
+        third = self.cli('--apply')
+        self.assertEqual((third['jpeg_checked'], third['already_checked_by_amber']), (0, 1))
 
 
 @unittest.skipUnless(os.environ.get('AMBER_BASELINE_ZIP') and shutil.which('jpegtran'),
