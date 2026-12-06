@@ -149,9 +149,13 @@ def compare_mpf(original, candidate, seg_o, seg_n):
 
 
 def pixels(head):
-    with Image.open(io.BytesIO(head)) as im:
-        im.load()
-        return im.size, im.mode, im.tobytes()
+    try:
+        with Image.open(io.BytesIO(head)) as im:
+            im.load()
+            return im.size, im.mode, im.tobytes()
+    except (Image.DecompressionBombError, OSError, ValueError, SyntaxError) as exc:
+        # e.g. a 200 MP photo over Pillow's pixel limit: refuse this photo only, keep the cause.
+        raise PreviewError(f'pixel_check_failed: {type(exc).__name__}: {exc}') from exc
 
 
 def coefficients_equal(a, b, comparator):
@@ -193,6 +197,8 @@ def build(original, comparator):
     segs, end = split(original)
     head, tail = original[:end], original[end:]
     kind = trailer_kind(original, segs, tail)
+    # The owner exception covers photos with data after the image only.
+    require(tail, 'no_trailer')
     if 'unknown_trailer' in kind:
         exc = PreviewError('unknown_trailer')
         exc.signature = tail_signature(tail)

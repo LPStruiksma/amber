@@ -31,6 +31,8 @@ import tempfile
 import time
 import traceback
 
+from PIL import Image
+
 try:
     from . import baseline_jpeg_preview as adapter
     from . import photo_batch_trailer as trailer
@@ -487,7 +489,8 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
             try:
                 saved = (process(archive, journal, path, kind, label, ai_dirs, interrupt=interrupt) if apply else
                          measure(archive, path, kind, ai_dirs, min_mb))
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError) as exc:
+                # Per-photo refusal (e.g. a 200 MP photo over Pillow's pixel limit); the run continues.
                 if isinstance(exc, Refused):
                     raise
                 reason = str(exc) if isinstance(exc, codec.PreviewError) else f'{type(exc).__name__}: {exc}'

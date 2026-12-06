@@ -112,6 +112,18 @@ class TrailerBuildTests(unittest.TestCase):
             t.verify(raw, bytes(broken), self.cmp)
         self.assertEqual(str(caught.exception), 'mpf_entry_not_preserved')
 
+    def test_photo_without_trailer_refused(self):
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(jpeg(8), self.cmp)
+        self.assertEqual(str(caught.exception), 'no_trailer')
+
+    def test_huge_photo_refused_per_photo(self):
+        from unittest import mock
+        with mock.patch.object(t.Image, 'MAX_IMAGE_PIXELS', 1000):
+            with self.assertRaises(t.PreviewError) as caught:
+                t.build(jpeg(9) + sef_tail(), self.cmp)
+        self.assertTrue(str(caught.exception).startswith('pixel_check_failed: DecompressionBombError: '))
+
     def test_verify_catches_changed_metadata(self):
         raw = jpeg(7) + sef_tail()
         cand, _ = t.build(raw, self.cmp)
@@ -171,6 +183,33 @@ class TrailerApplyTests(unittest.TestCase):
             new = (self.folder/n).read_bytes()
             self.assertGreater(t.verify(self.files[n], new, t.codec.compile_helper(
                 'jpeg_compare', Path(tempfile.mkdtemp()))), 0)
+
+
+@unittest.skipUnless(os.environ.get('AMBER_BASELINE_ZIP') and shutil.which('jpegtran'),
+                     'local baseline archive and jpegtran required')
+class HugePhotoRunTests(unittest.TestCase):
+    def test_pixel_limit_refuses_one_photo_and_run_continues(self):
+        from unittest import mock
+        archive = str(Path(os.environ['AMBER_BASELINE_ZIP']).absolute())
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            folder, home = root/'DCIM', root/'home'
+            folder.mkdir()
+            home.mkdir()
+            (folder/'huge_plain.jpg').write_bytes(jpeg(20, (400, 300)))
+            (folder/'huge_sef.jpg').write_bytes(jpeg(22, (400, 300)) + sef_tail())
+            (folder/'small.jpg').write_bytes(jpeg(21, (64, 48)) + sef_tail())
+            # 400x300 = 120,000 px is over 2x the patched limit (bomb); 64x48 is under.
+            with mock.patch.object(t.Image, 'MAX_IMAGE_PIXELS', 50_000):
+                report = b.run(archive, folder, apply=True, home=home, min_mb=0, min_free_bytes=0)
+            # Plain huge photo: the baseline's Image.open raises; recorded per photo, run continues.
+            self.assertEqual(report['status'], 'ok_with_failures')
+            [failure] = report['failures']
+            self.assertIn('DecompressionBombError', failure['error'])
+            # Huge photo with a trailer: the trailer path refuses it with the exact cause.
+            [bomb] = [k for k in report['reasons'] if 'pixel_check_failed: DecompressionBombError' in k]
+            self.assertEqual(report['reasons'][bomb], 1)
+            self.assertEqual(report['replaced'], 1)
 
 
 if __name__ == '__main__':
