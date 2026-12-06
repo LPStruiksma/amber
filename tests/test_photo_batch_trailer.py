@@ -53,8 +53,16 @@ def mpf_photo(seed):
     return raw + secondary, secondary
 
 
-def sef_tail():
-    return b'\0\0' + b'SEFH' + b'samsung-camera-block' * 3 + struct.pack('<I', 64) + b'SEFT'
+def sef_tail(data=b'samsung-camera-block' * 3, offset=None):
+    """Samsung SEF layout: data block, SEFH directory (one entry), directory length, SEFT."""
+    offset = len(data) if offset is None else offset
+    directory = b'SEFH' + struct.pack('<II', 107, 1) + struct.pack('<HHII', 0, 0x0a01, offset, len(data))
+    return data + directory + struct.pack('<I', len(directory)) + b'SEFT'
+
+
+def mp4(payload=bytes(range(256)) * 20):
+    ftyp = struct.pack('>I', 24) + b'ftypmp42' + b'\0\0\0\0' + b'isommp42'
+    return ftyp + struct.pack('>I', 8 + len(payload)) + b'mdat' + payload
 
 
 @unittest.skipUnless(shutil.which('jpegtran') and shutil.which('cc'), 'jpegtran and cc required')
@@ -72,7 +80,7 @@ class TrailerBuildTests(unittest.TestCase):
         self.assertLess(len(cand), len(raw))
 
     def test_motion_photo_video_kept(self):
-        video = b'\0\0\0\x18ftypmp42' + bytes(range(256)) * 20
+        video = mp4()
         raw = jpeg(2) + video
         cand, kind = t.build(raw, self.cmp)
         self.assertEqual(kind, 'motion_photo_video')
@@ -112,6 +120,45 @@ class TrailerBuildTests(unittest.TestCase):
             t.verify(raw, bytes(broken), self.cmp)
         self.assertEqual(str(caught.exception), 'mpf_entry_not_preserved')
 
+    def test_mpf_primary_size_follows_new_length(self):
+        raw, _ = mpf_photo(10)
+        cand, _ = t.build(raw, self.cmp)
+        _, end = t.split(cand)
+        [seg] = [s for s in t.split(cand)[0] if t.is_mpf(cand, s)]
+        self.assertEqual(t.mpf_entries(cand, seg)[0][2], end)
+        stale = bytearray(cand)
+        field = t.mpf_entries(cand, seg)[0][0] - 4
+        stale[field:field+4] = struct.pack('<I', t.split(raw)[1])
+        with self.assertRaises(t.PreviewError) as caught:
+            t.verify(raw, bytes(stale), self.cmp)
+        self.assertTrue(str(caught.exception).startswith('mpf_primary_size_mismatch '))
+
+    def test_metadata_alone_identifies_nothing(self):
+        xmp = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta Camera:MotionPhoto="0"/>'
+        raw = jpeg(11)
+        i = raw.index(b'\xff\xdb')
+        raw = raw[:i] + b'\xff\xe1' + struct.pack('>H', len(xmp)+2) + xmp + raw[i:]
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(raw + b'mystery-data', self.cmp)
+        self.assertEqual(str(caught.exception), 'unknown_trailer')
+        mpf, _ = mpf_photo(12)
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(mpf + b'mystery-data', self.cmp)
+        self.assertEqual(str(caught.exception), 'unknown_trailer')
+        self.assertIn('uncovered_head=6d797374', caught.exception.signature)
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(jpeg(13) + b'mystery' + sef_tail(), self.cmp)
+        self.assertEqual(str(caught.exception), 'unknown_trailer')
+
+    def test_combined_trailer_and_bad_sef_directory(self):
+        raw, secondary = mpf_photo(14)
+        raw = raw + mp4() + b'\0' * 16 + sef_tail()
+        cand, kind = t.build(raw, self.cmp)
+        self.assertEqual(kind, 'samsung_sef+mpf_offsets+motion_photo_video')
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(jpeg(15) + sef_tail(offset=9999), self.cmp)
+        self.assertTrue(str(caught.exception).startswith('sef_block_outside_trailer entry=0 type=0x0a01 offset=9999'))
+
     def test_photo_without_trailer_refused(self):
         with self.assertRaises(t.PreviewError) as caught:
             t.build(jpeg(8), self.cmp)
@@ -146,7 +193,7 @@ class TrailerApplyTests(unittest.TestCase):
         self.home.mkdir()
         mpf, self.secondary = mpf_photo(10)
         self.files = {'sef.jpg': jpeg(11) + sef_tail(), 'mpf.jpg': mpf,
-                      'motion.jpg': jpeg(12) + b'\0\0\0\x18ftypmp42video',
+                      'motion.jpg': jpeg(12) + mp4(b'video'),
                       'mystery.jpg': jpeg(13) + b'mystery-data'}
         for n, raw in self.files.items():
             (self.folder/n).write_bytes(raw)

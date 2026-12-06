@@ -10,7 +10,10 @@ part and keeps everything else exactly:
   coefficients, same decoded pixels;
 * every APP/COM metadata segment stays byte-identical, except the offset fields
   of an MPF index, which are moved by exactly the bytes the image part shrank so
-  they keep pointing at the same embedded images;
+  they keep pointing at the same embedded images, and the MPF primary-image size,
+  which is set to the new primary JPEG length;
+* a trailer is identified only when every non-zero byte lies inside a structure
+  walked here: the SEF directory's blocks, an MPF-indexed JPEG or an MP4 box chain;
 * the trailer is appended byte-for-byte. Samsung SEF and Google Motion Photo
   locate their data from the end of the file, so they stay valid.
 
@@ -80,24 +83,111 @@ def is_mpf(raw, seg):
     return code == 0xe2 and raw[a:a+4] == b'MPF\0'
 
 
-def trailer_kind(raw, segs, tail):
-    kinds = []
-    if tail.endswith(b'SEFT'):
+def sef_span(tail):
+    """Samsung SEF trailer: data blocks, then 'SEFH' directory, uint32 directory length, 'SEFT'.
+
+    Directory entries (12 bytes: pad, type, offset back from SEFH, length) locate each data
+    block before SEFH. Returns (start, end) inside tail, None if there is no SEFT footer,
+    or raises with the exact field that did not fit.
+    """
+    if len(tail) < 8 or not tail.endswith(b'SEFT'):
+        return None
+    n = struct.unpack('<I', tail[-8:-4])[0]
+    h = len(tail) - 8 - n
+    require(h >= 0 and tail[h:h+4] == b'SEFH', f'sef_header_missing dir_len={n} tail_bytes={len(tail)}')
+    require(h + 12 <= len(tail) - 8, f'sef_directory_short dir_len={n}')
+    count = struct.unpack('<I', tail[h+8:h+12])[0]
+    require(h + 12 + 12*count <= len(tail) - 8, f'sef_directory_short count={count} dir_len={n}')
+    first = h
+    for i in range(count):
+        _, typ, off, size = struct.unpack('<HHII', tail[h+12+12*i:h+24+12*i])
+        block = h - off
+        require(0 <= block and block + size <= h,
+                f'sef_block_outside_trailer entry={i} type={typ:#06x} offset={off} size={size} sefh_at={h}')
+        first = min(first, block)
+    return first, len(tail)
+
+
+def mp4_end(tail, pos, limit):
+    """End of a top-level MP4 box chain that starts with 'ftyp' at pos, or None."""
+    if tail[pos+4:pos+8] != b'ftyp':
+        return None
+    while pos + 8 <= limit:
+        size, typ = struct.unpack('>I4s', tail[pos:pos+8])
+        if not all(0x20 <= c < 0x7f for c in typ):
+            break
+        if size == 1:
+            if pos + 16 > limit:
+                break
+            size = struct.unpack('>Q', tail[pos+8:pos+16])[0]
+            if size < 16:
+                break
+        elif size == 0:
+            size = limit - pos
+        elif size < 8:
+            break
+        if pos + size > limit:
+            break
+        pos += size
+    return pos
+
+
+def trailer_parts(raw, segs, end):
+    """Identify every byte after EOI. Returns (kind, uncovered (start, end) or None).
+
+    A trailer counts as identified only when each non-zero byte belongs to a structure we
+    can walk: the Samsung SEF block, an MPF-indexed embedded JPEG, or an MP4 box chain
+    (Motion Photo video). Metadata that merely names a format identifies nothing.
+    """
+    tail = raw[end:]
+    if not tail:
+        return 'no_trailer', None
+    kinds, spans = [], []
+    sef = sef_span(tail)
+    if sef:
         kinds.append('samsung_sef')
-    xmp = b''.join(raw[a:b] for c, a, b in segs
-                   if c == 0xe1 and raw[a:b].startswith(b'http://ns.adobe.com/xap/1.0/'))
-    if b'MotionPhoto' in xmp or b'MicroVideo' in xmp or b'ftyp' in tail[:4096]:
-        kinds.append('motion_photo_video')
-    if any(is_mpf(raw, s) for s in segs):
+        spans.append(sef)
+    for seg in segs:
+        if not is_mpf(raw, seg):
+            continue
         kinds.append('mpf_offsets')
-    if tail and not kinds:
-        kinds.append('zero_padding' if not tail.strip(b'\0') else 'unknown_trailer')
-    return '+'.join(kinds) or 'no_trailer'
+        for _, off, size, _, base in mpf_entries(raw, seg):
+            if off == 0:
+                continue
+            a = base + off - end
+            require(0 <= a and a + size <= len(tail) and tail[a:a+2] == b'\xff\xd8',
+                    f'mpf_entry_outside_trailer offset={off} size={size} image_end={end} file={len(raw)}')
+            spans.append((a, a + size))
+    covered = bytearray(len(tail))
+    for a, b in spans:
+        covered[a:b] = b'\1' * (b - a)
+    pos = 0
+    while pos < len(tail):
+        if covered[pos]:
+            pos += 1
+            continue
+        limit = covered.find(b'\1', pos)
+        limit = len(tail) if limit < 0 else limit
+        video = mp4_end(tail, pos, limit)
+        if video is None or video == pos:
+            if tail[pos] == 0:
+                pos += 1
+                continue
+            return '+'.join(kinds + ['unknown_trailer']), (pos, limit)
+        if 'motion_photo_video' not in kinds:
+            kinds.append('motion_photo_video')
+        covered[pos:video] = b'\1' * (video - pos)
+        pos = video
+    return '+'.join(kinds) or 'zero_padding', None
 
 
-def tail_signature(tail):
-    """First and last 16 bytes of an unidentified trailer, hex: groups trailers by format."""
-    return f'head={tail[:16].hex()} end={tail[-16:].hex()}'
+def tail_signature(tail, uncovered=None):
+    """First and last 16 bytes of the trailer, hex, plus where the unidentified part starts."""
+    sig = f'head={tail[:16].hex()} end={tail[-16:].hex()}'
+    if uncovered:
+        a, b = uncovered
+        sig += f' uncovered_at={a} uncovered_bytes={b-a} uncovered_head={tail[a:a+16].hex()}'
+    return sig
 
 
 def mpf_entries(raw, seg):
@@ -131,16 +221,23 @@ def mpf_entries(raw, seg):
     return out
 
 
-def compare_mpf(original, candidate, seg_o, seg_n):
-    """MPF segments equal except offsets; every non-primary entry points at the same bytes."""
+def compare_mpf(original, candidate, seg_o, seg_n, end_o, end_n):
+    """MPF segments equal except offsets and the primary size; every embedded image is unchanged.
+
+    The primary entry's size must equal its JPEG's length (SOI..EOI) before and after.
+    """
     eo, en = mpf_entries(original, seg_o), mpf_entries(candidate, seg_n)
     require(len(eo) == len(en), 'mpf_entry_count_changed')
     po, pn = bytearray(original[seg_o[1]:seg_o[2]]), bytearray(candidate[seg_n[1]:seg_n[2]])
     for (fo, off_o, size_o, _, base_o), (fn, off_n, size_n, _, base_n) in zip(eo, en):
-        require(size_o == size_n, 'mpf_size_changed')
         if off_o == 0:
             require(off_n == 0, 'mpf_primary_offset_changed')
+            require(size_o == end_o and size_n == end_n,
+                    f'mpf_primary_size_mismatch original={size_o}/{end_o} candidate={size_n}/{end_n}')
+            po[fo-seg_o[1]-4:fo-seg_o[1]] = b'\0'*4
+            pn[fn-seg_n[1]-4:fn-seg_n[1]] = b'\0'*4
         else:
+            require(size_o == size_n, 'mpf_size_changed')
             require(original[base_o+off_o:base_o+off_o+size_o] == candidate[base_n+off_n:base_n+off_n+size_n]
                     and candidate[base_n+off_n:base_n+off_n+2] == b'\xff\xd8', 'mpf_entry_not_preserved')
         po[fo-seg_o[1]:fo-seg_o[1]+4] = b'\0'*4
@@ -183,7 +280,7 @@ def verify(original, candidate, comparator):
         require(a[0] == b[0], 'metadata_order_changed')
         if is_mpf(original, a):
             require(is_mpf(candidate, b), 'mpf_lost')
-            compare_mpf(original, candidate, a, b)
+            compare_mpf(original, candidate, a, b, eo, en)
         else:
             require(original[a[1]:a[2]] == candidate[b[1]:b[2]], 'metadata_changed')
     coefficients_equal(original[:eo], candidate[:en], comparator)
@@ -196,12 +293,12 @@ def build(original, comparator):
     """Return (candidate bytes, trailer kind) or raise PreviewError with the reason."""
     segs, end = split(original)
     head, tail = original[:end], original[end:]
-    kind = trailer_kind(original, segs, tail)
     # The owner exception covers photos with data after the image only.
     require(tail, 'no_trailer')
-    if 'unknown_trailer' in kind:
+    kind, uncovered = trailer_parts(original, segs, end)
+    if uncovered:
         exc = PreviewError('unknown_trailer')
-        exc.signature = tail_signature(tail)
+        exc.signature = tail_signature(tail, uncovered)
         raise exc
     jpegtran = shutil.which('jpegtran')
     require(jpegtran is not None, 'missing_jpegtran (Termux: pkg install libjpeg-turbo-progs)')
@@ -219,8 +316,11 @@ def build(original, comparator):
     for so, sn in zip(old_mpf, new_mpf):
         old_entries = mpf_entries(original, so)
         frozen = bytes(new)
-        for (_, off, _, _, base_o), (field, _, _, e, base_n) in zip(old_entries, mpf_entries(frozen, sn)):
+        for (_, off, size, _, base_o), (field, _, _, e, base_n) in zip(old_entries, mpf_entries(frozen, sn)):
             if off == 0:
+                # The primary image's size is its SOI..EOI length, which just shrank.
+                require(size == end, f'mpf_primary_size_unexpected size={size} image_end={end}')
+                new[field-4:field] = struct.pack(e+'I', len(new))
                 continue
             target = base_o + off + delta  # the embedded image moves with the trailer
             new_off = target - base_n
