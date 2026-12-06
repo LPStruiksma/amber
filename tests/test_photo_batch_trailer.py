@@ -53,10 +53,17 @@ def mpf_photo(seed):
     return raw + secondary, secondary
 
 
-def sef_tail(data=b'samsung-camera-block' * 3, offset=None):
+def sef_block(typ=0x0a01, name=b'Image_UTC_Data', payload=b'1700000000000'):
+    """One SEF data block as ExifTool reads it: pad+type, name length, name, payload."""
+    return struct.pack('<HHI', 0, typ, len(name)) + name + payload
+
+
+def sef_tail(data=None, offset=None, typ=0x0a01, size=None):
     """Samsung SEF layout: data block, SEFH directory (one entry), directory length, SEFT."""
+    data = sef_block(typ) if data is None else data
     offset = len(data) if offset is None else offset
-    directory = b'SEFH' + struct.pack('<II', 107, 1) + struct.pack('<HHII', 0, 0x0a01, offset, len(data))
+    size = len(data) if size is None else size
+    directory = b'SEFH' + struct.pack('<II', 107, 1) + struct.pack('<HHII', 0, typ, offset, size)
     return data + directory + struct.pack('<I', len(directory)) + b'SEFT'
 
 
@@ -108,7 +115,7 @@ class TrailerBuildTests(unittest.TestCase):
         cand, _ = t.build(raw, self.cmp)
         with self.assertRaises(t.PreviewError) as caught:
             t.verify(raw, cand[:-1] + b'X', self.cmp)
-        self.assertEqual(str(caught.exception), 'trailer_changed original=92 candidate=92')
+        self.assertEqual(str(caught.exception), f'trailer_changed original={len(sef_tail())} candidate={len(sef_tail())}')
         raw, _ = mpf_photo(6)
         cand, _ = t.build(raw, self.cmp)
         segs, _ = t.split(cand)
@@ -159,13 +166,49 @@ class TrailerBuildTests(unittest.TestCase):
             t.build(jpeg(15) + sef_tail(offset=9999), self.cmp)
         self.assertTrue(str(caught.exception).startswith('sef_block_outside_trailer entry=0 type=0x0a01 offset=9999'))
 
+    def test_sef_motion_photo_with_absolute_video_offset_refused(self):
+        video = mp4()
+        raw = jpeg(17)
+        pointer = sef_block(0x0a30, b'MotionPhoto_Data', b'mpv2' + struct.pack('>II', len(raw), len(video)))
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(raw + video + sef_tail(data=pointer, typ=0x0a30), self.cmp)
+        self.assertEqual(str(caught.exception),
+                         f'sef_absolute_video_offset entry=0 offset={len(raw)} size={len(video)}')
+        # The same block holding the video itself (no absolute offset) is fine.
+        embedded = sef_block(0x0a30, b'MotionPhoto_Data', video)
+        cand, kind = t.build(raw + sef_tail(data=embedded, typ=0x0a30), self.cmp)
+        self.assertEqual(kind, 'samsung_sef')
+
+    def test_xmp_primary_item_length_refused(self):
+        def with_xmp(raw, body):
+            xmp = b'http://ns.adobe.com/xap/1.0/\0' + body
+            i = raw.index(b'\xff\xdb')
+            return raw[:i] + b'\xff\xe1' + struct.pack('>H', len(xmp)+2) + xmp + raw[i:]
+        video = mp4()
+        items = (b'<rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="image/jpeg" '
+                 b'Item:Semantic="Primary" Item:Length="%d"/></rdf:li>'
+                 b'<rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="video/mp4" '
+                 b'Item:Semantic="MotionPhoto" Item:Length="%d"/></rdf:li>')
+        raw = with_xmp(jpeg(19), items % (12345, len(video))) + video
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(raw, self.cmp)
+        self.assertTrue(str(caught.exception).startswith('xmp_primary_length length=12345 '))
+        # Primary length 0 (the usual form): only end-relative lengths remain, which stay valid.
+        raw = with_xmp(jpeg(19), items % (0, len(video))) + video
+        cand, kind = t.build(raw, self.cmp)
+        self.assertEqual(kind, 'motion_photo_video')
+
+    def test_malformed_sef_block_refused(self):
+        bad = struct.pack('<HHI', 0, 0x0a01, 999) + b'short'
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(jpeg(18) + sef_tail(data=bad), self.cmp)
+        self.assertEqual(str(caught.exception), 'sef_block_malformed entry=0 type=0x0a01 size=13 name_length=999')
+
     def test_bytes_between_sef_blocks_are_not_covered(self):
-        block = b'known-block'
+        block = sef_block()
         data = block + b'unidentified-extension'
-        tail = sef_tail(data=data, offset=len(data))
-        # Directory indexes only the first 11 bytes; the extension after it is not a block.
-        i = tail.index(b'SEFH') + 12
-        tail = tail[:i] + struct.pack('<HHII', 0, 0x0a01, len(data), len(block)) + tail[i+12:]
+        # The directory indexes only the block; the extension after it is not a block.
+        tail = sef_tail(data=data, offset=len(data), size=len(block))
         with self.assertRaises(t.PreviewError) as caught:
             t.build(jpeg(16) + tail, self.cmp)
         self.assertEqual(str(caught.exception), 'unknown_trailer')

@@ -21,6 +21,7 @@ part and keeps everything else exactly:
 ``build``. Trailers we cannot identify are refused with their signature kept.
 """
 import io
+import re
 import shutil
 import struct
 import subprocess
@@ -87,7 +88,8 @@ def sef_span(tail):
     """Samsung SEF trailer: data blocks, then 'SEFH' directory, uint32 directory length, 'SEFT'.
 
     Directory entries (12 bytes: pad, type, offset back from SEFH, length) locate each data
-    block before SEFH. Returns the spans (start, end) inside tail of each block and of the
+    block before SEFH. A block holding an absolute file offset (Motion Photo v2 "mpv2")
+    is refused: the offset would point at the wrong place once the image shrinks. Returns the spans (start, end) inside tail of each block and of the
     directory through SEFT, None if there is no SEFT footer, or raises with the exact field
     that did not fit. Bytes between blocks are not covered: they go through the normal check.
     """
@@ -105,6 +107,17 @@ def sef_span(tail):
         block = h - off
         require(0 <= block and block + size <= h,
                 f'sef_block_outside_trailer entry={i} type={typ:#06x} offset={off} size={size} sefh_at={h}')
+        # Block: 4 bytes (pad, type), uint32 name length, name, payload (ExifTool Samsung.pm).
+        name_len = struct.unpack('<I', tail[block+4:block+8])[0] if size >= 8 else None
+        require(name_len is not None and 8 + name_len <= size,
+                f'sef_block_malformed entry={i} type={typ:#06x} size={size} name_length={name_len}')
+        payload = tail[block+8+name_len:block+size]
+        # Motion Photo v2 stores "mpv2" + absolute file offset + size of the video. Shrinking
+        # the image moves the video, so that pointer would go stale: refuse (trailer stays
+        # byte-identical under the owner exception, so it cannot be rewritten).
+        if typ == 0x0a30 and len(payload) == 12 and payload[:4] == b'mpv2':
+            v_off, v_size = struct.unpack('>II', payload[4:])
+            raise PreviewError(f'sef_absolute_video_offset entry={i} offset={v_off} size={v_size}')
         spans.append((block, block + size))
     return spans
 
@@ -180,6 +193,23 @@ def trailer_parts(raw, segs, end):
         covered[pos:video] = b'\1' * (video - pos)
         pos = video
     return '+'.join(kinds) or 'zero_padding', None
+
+
+def xmp_primary_length(raw, segs):
+    """Google Container XMP: a Primary item with a non-zero Item:Length describes the primary
+    JPEG's size, which the shrink changes. Other items are located from the end of the file
+    (Item:Length, GCamera:MicroVideoOffset) and stay valid. Returns the stale length or None."""
+    xmp = b''.join(raw[a:b] for c, a, b in segs
+                   if c == 0xe1 and raw[a:b].startswith((b'http://ns.adobe.com/xap/1.0/',
+                                                         b'http://ns.adobe.com/xmp/extension/')))
+    for m in re.finditer(rb'Item:Semantic\s*=\s*"Primary"|<Item:Semantic>\s*Primary\s*<', xmp):
+        start = xmp.rfind(b'<rdf:li', 0, m.start())
+        stop = xmp.find(b'</rdf:li>', m.end())
+        item = xmp[max(start, 0):stop if stop >= 0 else len(xmp)]
+        length = re.search(rb'Item:Length\s*=\s*"(\d+)"|<Item:Length>\s*(\d+)\s*<', item)
+        if length and int(length.group(1) or length.group(2)):
+            return int(length.group(1) or length.group(2))
+    return None
 
 
 def tail_signature(tail, uncovered=None):
@@ -301,6 +331,8 @@ def build(original, comparator):
     head, tail = original[:end], original[end:]
     # The owner exception covers photos with data after the image only.
     require(tail, 'no_trailer')
+    stale = xmp_primary_length(original, segs)
+    require(stale is None, f'xmp_primary_length length={stale} image_end={end}')
     kind, uncovered = trailer_parts(original, segs, end)
     if uncovered:
         exc = PreviewError('unknown_trailer')
