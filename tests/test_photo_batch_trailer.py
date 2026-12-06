@@ -181,7 +181,13 @@ class TrailerBuildTests(unittest.TestCase):
 
     def test_xmp_primary_item_length_refused(self):
         def with_xmp(raw, body):
-            xmp = b'http://ns.adobe.com/xap/1.0/\0' + body
+            xmp = (b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+                   b'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description '
+                   b'xmlns:Container="http://ns.google.com/photos/1.0/container/" '
+                   b'xmlns:Item="http://ns.google.com/photos/1.0/container/item/" '
+                   b'xmlns:I2="http://ns.google.com/photos/1.0/container/item/">'
+                   b'<Container:Directory><rdf:Seq>' + body +
+                   b'</rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>')
             i = raw.index(b'\xff\xdb')
             return raw[:i] + b'\xff\xe1' + struct.pack('>H', len(xmp)+2) + xmp + raw[i:]
         video = mp4()
@@ -192,7 +198,20 @@ class TrailerBuildTests(unittest.TestCase):
         raw = with_xmp(jpeg(19), items % (12345, len(video))) + video
         with self.assertRaises(t.PreviewError) as caught:
             t.build(raw, self.cmp)
-        self.assertTrue(str(caught.exception).startswith('xmp_primary_length length=12345 '))
+        self.assertTrue(str(caught.exception).startswith("xmp_primary_length length='12345' "))
+        # Same meaning, other serializations: single quotes, another prefix, element form.
+        for primary in (b"<Container:Item Item:Semantic='Primary' Item:Length='12345'/>",
+                        b'<Container:Item I2:Semantic="Primary" I2:Length="12345"/>',
+                        b'<Container:Item><Item:Semantic>Primary</Item:Semantic>'
+                        b'<Item:Length>12345</Item:Length></Container:Item>'):
+            body = b'<rdf:li rdf:parseType="Resource">' + primary + b'</rdf:li>'
+            with self.subTest(primary=primary), self.assertRaises(t.PreviewError) as caught:
+                t.build(with_xmp(jpeg(19), body) + video, self.cmp)
+            self.assertTrue(str(caught.exception).startswith("xmp_primary_length length='12345' "))
+        broken = with_xmp(jpeg(19), b'<rdf:li><broken') + video
+        with self.assertRaises(t.PreviewError) as caught:
+            t.build(broken, self.cmp)
+        self.assertTrue(str(caught.exception).startswith('xmp_unparsable '))
         # Primary length 0 (the usual form): only end-relative lengths remain, which stay valid.
         raw = with_xmp(jpeg(19), items % (0, len(video))) + video
         cand, kind = t.build(raw, self.cmp)

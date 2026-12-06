@@ -195,20 +195,58 @@ def trailer_parts(raw, segs, end):
     return '+'.join(kinds) or 'zero_padding', None
 
 
+ITEM_NS = 'http://ns.google.com/photos/1.0/container/item/'
+XMP_MAIN = b'http://ns.adobe.com/xap/1.0/\0'
+XMP_EXT = b'http://ns.adobe.com/xmp/extension/\0'
+
+
+def xmp_packets(raw, segs):
+    """Main XMP packet plus each reassembled Extended XMP packet (GUID, length, offset chunks)."""
+    packets, ext = [], {}
+    for c, a, b in segs:
+        if c != 0xe1:
+            continue
+        data = raw[a:b]
+        if data.startswith(XMP_MAIN):
+            packets.append(data[len(XMP_MAIN):])
+        elif data.startswith(XMP_EXT) and len(data) >= len(XMP_EXT) + 40:
+            h = len(XMP_EXT)
+            guid, offset = data[h:h+32], struct.unpack('>I', data[h+36:h+40])[0]
+            ext.setdefault(guid, {})[offset] = data[h+40:]
+    for chunks in ext.values():
+        packets.append(b''.join(chunks[k] for k in sorted(chunks)))
+    return packets
+
+
 def xmp_primary_length(raw, segs):
     """Google Container XMP: a Primary item with a non-zero Item:Length describes the primary
     JPEG's size, which the shrink changes. Other items are located from the end of the file
-    (Item:Length, GCamera:MicroVideoOffset) and stay valid. Returns the stale length or None."""
-    xmp = b''.join(raw[a:b] for c, a, b in segs
-                   if c == 0xe1 and raw[a:b].startswith((b'http://ns.adobe.com/xap/1.0/',
-                                                         b'http://ns.adobe.com/xmp/extension/')))
-    for m in re.finditer(rb'Item:Semantic\s*=\s*"Primary"|<Item:Semantic>\s*Primary\s*<', xmp):
-        start = xmp.rfind(b'<rdf:li', 0, m.start())
-        stop = xmp.find(b'</rdf:li>', m.end())
-        item = xmp[max(start, 0):stop if stop >= 0 else len(xmp)]
-        length = re.search(rb'Item:Length\s*=\s*"(\d+)"|<Item:Length>\s*(\d+)\s*<', item)
-        if length and int(length.group(1) or length.group(2)):
-            return int(length.group(1) or length.group(2))
+    (Item:Length, GCamera:MicroVideoOffset) and stay valid.
+
+    Parsed as XML by namespace URI, so quoting, prefixes and attribute-vs-element form do not
+    matter. Returns None when no Primary item carries a length, else a refusal text. A packet
+    that mentions the Item namespace but does not parse is refused too.
+    """
+    import xml.etree.ElementTree as ET
+    for packet in xmp_packets(raw, segs):
+        if ITEM_NS.encode() not in packet:
+            continue
+        start, stop = packet.find(b'<x:xmpmeta'), packet.rfind(b'</x:xmpmeta>')
+        body = packet[start:stop+len(b'</x:xmpmeta>')] if 0 <= start < stop else packet
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError as exc:
+            return f'xmp_unparsable {exc}'
+        for el in root.iter():
+            props = {k.split('}', 1)[1]: v for k, v in el.attrib.items() if k.startswith('{' + ITEM_NS)}
+            for child in el:
+                if isinstance(child.tag, str) and child.tag.startswith('{' + ITEM_NS):
+                    props[child.tag.split('}', 1)[1]] = (child.text or '')
+            if (props.get('Semantic') or '').strip() != 'Primary':
+                continue
+            length = (props.get('Length') or '0').strip()
+            if not length.isdigit() or int(length):
+                return f'xmp_primary_length length={length!r}'
     return None
 
 
@@ -332,7 +370,7 @@ def build(original, comparator):
     # The owner exception covers photos with data after the image only.
     require(tail, 'no_trailer')
     stale = xmp_primary_length(original, segs)
-    require(stale is None, f'xmp_primary_length length={stale} image_end={end}')
+    require(stale is None, f'{stale} image_end={end}')
     kind, uncovered = trailer_parts(original, segs, end)
     if uncovered:
         exc = PreviewError('unknown_trailer')
