@@ -560,6 +560,16 @@ def process_output(exc):
 NOT_STRUCTURAL = ('no_savings', 'savings_below_baseline_threshold', 'baseline_ineligible', 'source_changed')
 
 
+# Refusals caused by the device setup (a missing or failing tool), not by the photo. They
+# are journaled without SKIP_RULES, so the next run checks the photo again once fixed.
+ENVIRONMENT_REFUSALS = ('missing_jpegtran', 'jpegtran', 'coefficient_check_failed')
+
+
+def skip_rules(refusal_text):
+    code = re.match(r'[a-z_0-9]*', refusal_text or '').group()
+    return None if code in ENVIRONMENT_REFUSALS else SKIP_RULES
+
+
 def comparator():
     return codec.compile_helper('jpeg_compare', Path(tempfile.gettempdir()))
 
@@ -649,7 +659,8 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
             raise
     if result['status'] != 'candidate_created':
         journal.write(dict(path=str(path), state='skipped', reason=result['reason'], old=old,
-                           history=label, rules=SKIP_RULES, baseline_refusal=baseline_refusal, **detail))
+                           history=label, rules=skip_rules(detail.get('trailer_refusal')),
+                           baseline_refusal=baseline_refusal, **detail))
         return result['reason'], 0
     try:
         # Android shared storage refuses chmod but gives every file the same mode.
@@ -685,7 +696,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
         os.unlink(candidate)
         sync_directory(path.parent)
         journal.write(dict(path=str(path), state='skipped', reason=str(exc), old=old, history=label,
-                           rules=SKIP_RULES, baseline_refusal=baseline_refusal))
+                           rules=skip_rules(str(exc)), baseline_refusal=baseline_refusal))
         return str(exc), 0
     if interrupt == 'before_rename':
         os._exit(73)
