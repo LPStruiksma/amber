@@ -48,9 +48,12 @@ MIB = 1024 * 1024
 
 # Owner-approved floors (amber#48, 2026-12-04). Change only with an owner decision.
 # Skips recorded under other rules are checked again: a newer rule may now accept the photo.
-SKIP_RULES = 'trailer-v1'
-ORDINARY_FLOOR = 0.05
-AI_FLOOR = 0.03  # applied inside the baseline adapter for AI files; listed here for the report
+# no-floor-v1: skips for being below the old 5%/3% floor are retried too.
+SKIP_RULES = 'no-floor-v1'
+# Owner decision 2026-12-06 01:31Z ("Drop the floor"): any lossless saving counts, AI files too.
+# Zero savings is still refused (codec 'no_savings', trailer 'no_savings').
+ORDINARY_FLOOR = 0.0
+AI_FLOOR = 0.0
 
 # Old optimizer scripts from the baseline archive; any running copy means "stop it first".
 OLD_OPTIMIZERS = ('photo_storage_optimizer', 'video_storage_optimizer',
@@ -595,7 +598,8 @@ def trailer_attempt(path, is_ai, refused_reason):
         TRAILER_FALLBACKS.append((refused_reason, outcome))
         return f'{refused_reason}; {outcome}', None, detail
     floor = AI_FLOOR if is_ai else ORDINARY_FLOOR
-    if len(original) - len(candidate) < len(original)*floor:
+    saved = len(original) - len(candidate)
+    if saved <= 0 or saved < len(original)*floor:
         TRAILER_FALLBACKS.append((refused_reason, 'trailer_path: savings_below_floor'))
         return f'{refused_reason}; trailer_path: savings_below_floor', None, {}
     TRAILER_FALLBACKS.append((refused_reason, f'lossless_kept_trailer:{kind}'))
@@ -606,7 +610,8 @@ def measure(archive, path, kind, ai_dirs, min_mb):
     """Dry run: build the candidate in private scratch only, measure, discard."""
     with tempfile.TemporaryDirectory(prefix='amber-dry-') as name:
         result = adapter.preview(archive, path, Path(name)/'candidate.jpg', min_mb=min_mb,
-                                 jpeg_saving=ORDINARY_FLOOR, ai_folders=ai_dirs)
+                                 jpeg_saving=ORDINARY_FLOOR, ai_saving=AI_FLOOR,
+                                 ai_folders=ai_dirs)
     if result['status'] == 'candidate_created':
         return 'lossless', result['candidate_savings_bytes']
     if result['reason'] in NOT_STRUCTURAL:
@@ -626,7 +631,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     try:
         # min_mb=0: the size threshold was already applied when the file was selected.
         result = adapter.preview(archive, path, candidate, min_mb=0, jpeg_saving=ORDINARY_FLOOR,
-                                 ai_folders=ai_dirs)
+                                 ai_saving=AI_FLOOR, ai_folders=ai_dirs)
     except BaseException as exc:
         if os.path.lexists(candidate):
             os.unlink(candidate)
@@ -682,7 +687,8 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
         else:
             trailer.verify(source_bytes, cand_bytes, comparator())
         floor = AI_FLOOR if kind[1] else ORDINARY_FLOOR
-        codec.require(old['stat'][2]-new['stat'][2] >= old['stat'][2]*floor, 'savings_below_floor')
+        saved = old['stat'][2]-new['stat'][2]
+        codec.require(saved > 0 and saved >= old['stat'][2]*floor, 'savings_below_floor')
         # Validation takes a while: bind the source again (full hash) right before the swap.
         codec.require(binding(path) == old, 'source_changed_before_replace')
         codec.require(binding(candidate) == new, 'candidate_changed')

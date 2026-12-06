@@ -307,7 +307,7 @@ class PhotoBatchUnitTests(unittest.TestCase):
     """Run in public CI too (no baseline archive needed)."""
 
     def test_floors_match_owner_decision(self):
-        self.assertEqual((b.ORDINARY_FLOOR, b.AI_FLOOR), (0.05, 0.03))
+        self.assertEqual((b.ORDINARY_FLOOR, b.AI_FLOOR), (0.0, 0.0))
 
     def test_all_sizes_by_default_owner_decision(self):
         import inspect
