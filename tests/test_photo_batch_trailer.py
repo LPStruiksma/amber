@@ -108,7 +108,7 @@ class TrailerBuildTests(unittest.TestCase):
         cand, _ = t.build(raw, self.cmp)
         with self.assertRaises(t.PreviewError) as caught:
             t.verify(raw, cand[:-1] + b'X', self.cmp)
-        self.assertEqual(str(caught.exception), 'trailer_changed')
+        self.assertEqual(str(caught.exception), 'trailer_changed original=92 candidate=92')
         raw, _ = mpf_photo(6)
         cand, _ = t.build(raw, self.cmp)
         segs, _ = t.split(cand)
@@ -189,7 +189,7 @@ class TrailerBuildTests(unittest.TestCase):
         i = cand.index(b'SyntheticCam')
         with self.assertRaises(t.PreviewError) as caught:
             t.verify(raw, cand[:i] + b'X' + cand[i+1:], self.cmp)
-        self.assertEqual(str(caught.exception), 'metadata_changed')
+        self.assertRegex(str(caught.exception), r'^metadata_changed index=\d+ marker=0xe1 bytes=\d+/\d+$')
 
 
 @unittest.skipUnless(os.environ.get('AMBER_BASELINE_ZIP') and shutil.which('jpegtran'),
@@ -235,6 +235,22 @@ class TrailerApplyTests(unittest.TestCase):
                           'lossless_kept_trailer:samsung_sef'])
         [mystery] = [k for k in report['reasons'] if 'unknown_trailer' in k]
         self.assertEqual('trailing-data-or-motion-photo; trailer_path: unknown_trailer', mystery)
+        # The baseline refusal that led to each fallback stays visible, also on success.
+        self.assertEqual(sorted((f['baseline_refusal'], f['outcome'], f['count']) for f in report['trailer_fallbacks']),
+                         [('trailing-data-or-motion-photo', o, 1) for o in (
+                             'lossless_kept_trailer:motion_photo_video', 'lossless_kept_trailer:mpf_offsets',
+                             'lossless_kept_trailer:samsung_sef', 'trailer_path: unknown_trailer')])
+        rows = [json.loads(line) for line in
+                (self.home/'.local/share/amber/photo_journal.jsonl').read_text().splitlines()]
+        committed = [r for r in rows if r['state'] == 'committed']
+        self.assertEqual(len(committed), 3)
+        [skip] = [r for r in rows if r['state'] == 'skipped']
+        self.assertEqual((skip['trailer_refusal'], skip['baseline_refusal']),
+                         ('unknown_trailer', 'trailing-data-or-motion-photo'))
+        self.assertTrue(skip['trailer_signature'].startswith('head=6d797374'))
+        for r in committed:
+            self.assertEqual(r['baseline_refusal'], 'trailing-data-or-motion-photo')
+            self.assertTrue(r['method'].startswith('lossless_kept_trailer:'))
         [sig] = report['unknown_trailer_signatures']
         self.assertEqual(sig['count'], 1)
         self.assertTrue(sig['signature'].startswith('head=6d797374'))
@@ -285,8 +301,15 @@ class HugePhotoRunTests(unittest.TestCase):
             [failure] = report['failures']
             self.assertIn('DecompressionBombError', failure['error'])
             # Huge photo with a trailer: the trailer path refuses it with the exact cause.
-            [bomb] = [k for k in report['reasons'] if 'pixel_check_failed: DecompressionBombError' in k]
+            [bomb] = [k for k in report['reasons'] if k.endswith('trailer_path: pixel_check_failed')]
             self.assertEqual(report['reasons'][bomb], 1)
+            [refusal] = report['trailer_refusals']
+            [text] = refusal['texts']
+            self.assertEqual(refusal['code'], 'pixel_check_failed')
+            self.assertTrue(text.startswith('pixel_check_failed: DecompressionBombError: '), text)
+            rows = [json.loads(line) for line in (home/'.local/share/amber/photo_journal.jsonl').read_text().splitlines()]
+            [row] = [r for r in rows if r['path'].endswith('huge_sef.jpg') and r['state'] == 'skipped']
+            self.assertEqual(row['trailer_refusal'], text)
             self.assertEqual(report['replaced'], 1)
 
 

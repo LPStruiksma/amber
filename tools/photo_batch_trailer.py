@@ -45,25 +45,25 @@ def split(raw):
     require(raw[:2] == b'\xff\xd8', 'not_jpeg')
     pos, segs, scans = 2, [], 0
     while pos < len(raw):
-        require(raw[pos] == 0xff, 'bad_marker')
+        require(raw[pos] == 0xff, f'bad_marker at={pos} byte={raw[pos]:#04x}')
         while pos < len(raw) and raw[pos] == 0xff:
             pos += 1
-        require(pos < len(raw), 'truncated_marker')
+        require(pos < len(raw), f'truncated_marker at={pos}')
         code = raw[pos]
         pos += 1
         if code == 0xd9:
             require(scans > 0, 'no_scan')
             return segs, pos
-        require(code not in (0, 0xd8, 1, *range(0xd0, 0xd8)), 'unexpected_marker')
+        require(code not in (0, 0xd8, 1, *range(0xd0, 0xd8)), f'unexpected_marker at={pos-1} code={code:#04x}')
         n = int.from_bytes(raw[pos:pos+2], 'big')
-        require(n >= 2 and pos+n <= len(raw), 'bad_length')
+        require(n >= 2 and pos+n <= len(raw), f'bad_length at={pos} code={code:#04x} length={n} file={len(raw)}')
         segs.append((code, pos+2, pos+n))
         pos += n
         if code == 0xda:
             scans += 1
             while True:
                 pos = raw.find(b'\xff', pos)
-                require(0 <= pos < len(raw)-1, 'missing_eoi')
+                require(0 <= pos < len(raw)-1, f'missing_eoi scan={scans} file={len(raw)}')
                 c = raw[pos+1]
                 if c == 0 or 0xd0 <= c <= 0xd7:
                     pos += 2
@@ -71,7 +71,7 @@ def split(raw):
                     pos += 1
                 else:
                     break
-    raise PreviewError('missing_eoi')
+    raise PreviewError(f'missing_eoi file={len(raw)}')
 
 
 def is_metadata(code):
@@ -199,21 +199,22 @@ def mpf_entries(raw, seg):
     _, a, b = seg
     base = a + 4
     order = raw[base:base+2]
-    require(order in (b'II', b'MM'), 'mpf_bad_byte_order')
+    require(order in (b'II', b'MM'), f'mpf_bad_byte_order value={order.hex()}')
     e = '<' if order == b'II' else '>'
-    require(struct.unpack(e+'H', raw[base+2:base+4])[0] == 42, 'mpf_bad_header')
+    require(struct.unpack(e+'H', raw[base+2:base+4])[0] == 42, f'mpf_bad_header value={raw[base+2:base+4].hex()}')
     ifd = base + struct.unpack(e+'I', raw[base+4:base+8])[0]
-    require(base+8 <= ifd and ifd+2 <= b, 'mpf_bad_ifd')
+    require(base+8 <= ifd and ifd+2 <= b, f'mpf_bad_ifd ifd_offset={ifd-base} segment_bytes={b-a}')
     count = struct.unpack(e+'H', raw[ifd:ifd+2])[0]
     entries_at = entries_len = None
     for i in range(count):
         t = ifd + 2 + 12*i
-        require(t+12 <= b, 'mpf_bad_ifd')
+        require(t+12 <= b, f'mpf_bad_ifd entries={count} segment_bytes={b-a}')
         tag, typ, n, value = struct.unpack(e+'HHII', raw[t:t+12])
         if tag == 0xb002:
-            require(typ == 7 and n % 16 == 0, 'mpf_bad_entry_table')
+            require(typ == 7 and n % 16 == 0, f'mpf_bad_entry_table type={typ} count={n}')
             entries_at, entries_len = base + value, n
-    require(entries_at is not None and entries_at + entries_len <= b, 'mpf_no_entry_table')
+    require(entries_at is not None and entries_at + entries_len <= b,
+            f'mpf_no_entry_table at={None if entries_at is None else entries_at-base} length={entries_len} segment_bytes={b-a}')
     out = []
     for i in range(entries_len // 16):
         p = entries_at + 16*i
@@ -228,22 +229,23 @@ def compare_mpf(original, candidate, seg_o, seg_n, end_o, end_n):
     The primary entry's size must equal its JPEG's length (SOI..EOI) before and after.
     """
     eo, en = mpf_entries(original, seg_o), mpf_entries(candidate, seg_n)
-    require(len(eo) == len(en), 'mpf_entry_count_changed')
+    require(len(eo) == len(en), f'mpf_entry_count_changed original={len(eo)} candidate={len(en)}')
     po, pn = bytearray(original[seg_o[1]:seg_o[2]]), bytearray(candidate[seg_n[1]:seg_n[2]])
     for (fo, off_o, size_o, _, base_o), (fn, off_n, size_n, _, base_n) in zip(eo, en):
         if off_o == 0:
-            require(off_n == 0, 'mpf_primary_offset_changed')
+            require(off_n == 0, f'mpf_primary_offset_changed candidate={off_n}')
             require(size_o == end_o and size_n == end_n,
                     f'mpf_primary_size_mismatch original={size_o}/{end_o} candidate={size_n}/{end_n}')
             po[fo-seg_o[1]-4:fo-seg_o[1]] = b'\0'*4
             pn[fn-seg_n[1]-4:fn-seg_n[1]] = b'\0'*4
         else:
-            require(size_o == size_n, 'mpf_size_changed')
+            require(size_o == size_n, f'mpf_size_changed original={size_o} candidate={size_n}')
             require(original[base_o+off_o:base_o+off_o+size_o] == candidate[base_n+off_n:base_n+off_n+size_n]
                     and candidate[base_n+off_n:base_n+off_n+2] == b'\xff\xd8', 'mpf_entry_not_preserved')
         po[fo-seg_o[1]:fo-seg_o[1]+4] = b'\0'*4
         pn[fn-seg_n[1]:fn-seg_n[1]+4] = b'\0'*4
-    require(po == pn, 'mpf_segment_changed')
+    require(po == pn, f'mpf_segment_changed first_difference={next((i for i, (x, y) in enumerate(zip(po, pn)) if x != y), min(len(po), len(pn)))} '
+                      f'bytes={len(po)}/{len(pn)}')
 
 
 def pixels(head):
@@ -266,27 +268,30 @@ def coefficients_equal(a, b, comparator):
         result = subprocess.run([str(comparator), str(pa), str(pb)], capture_output=True, timeout=60)
         require(result.returncode == 0 and not result.stderr,
                 f'coefficient_check_failed rc={result.returncode} '
-                f'{result.stderr.decode("utf8", "replace").strip()}')
+                f'stderr={result.stderr.decode("utf8", "replace").strip()!r} '
+                f'stdout={result.stdout.decode("utf8", "replace").strip()!r}')
 
 
 def verify(original, candidate, comparator):
     """Independent check of a finished candidate. Returns saved bytes."""
     so, eo = split(original)
     sn, en = split(candidate)
-    require(original[eo:] == candidate[en:], 'trailer_changed')
+    require(original[eo:] == candidate[en:], f'trailer_changed original={len(original)-eo} candidate={len(candidate)-en}')
     mo = [s for s in so if is_metadata(s[0])]
     mn = [s for s in sn if is_metadata(s[0])]
-    require(len(mo) == len(mn), 'metadata_segment_count_changed')
-    for a, b in zip(mo, mn):
-        require(a[0] == b[0], 'metadata_order_changed')
+    require(len(mo) == len(mn), f'metadata_segment_count_changed original={len(mo)} candidate={len(mn)}')
+    for i, (a, b) in enumerate(zip(mo, mn)):
+        require(a[0] == b[0], f'metadata_order_changed index={i} original={a[0]:#04x} candidate={b[0]:#04x}')
         if is_mpf(original, a):
-            require(is_mpf(candidate, b), 'mpf_lost')
+            require(is_mpf(candidate, b), f'mpf_lost index={i}')
             compare_mpf(original, candidate, a, b, eo, en)
         else:
-            require(original[a[1]:a[2]] == candidate[b[1]:b[2]], 'metadata_changed')
+            require(original[a[1]:a[2]] == candidate[b[1]:b[2]],
+                    f'metadata_changed index={i} marker={a[0]:#04x} bytes={a[2]-a[1]}/{b[2]-b[1]}')
     coefficients_equal(original[:eo], candidate[:en], comparator)
-    require(pixels(original[:eo]) == pixels(candidate[:en]), 'decoded_pixels_changed')
-    require(len(candidate) < len(original), 'no_savings')
+    po, pn = pixels(original[:eo]), pixels(candidate[:en])
+    require(po == pn, f'decoded_pixels_changed original={po[0]}/{po[1]} candidate={pn[0]}/{pn[1]}')
+    require(len(candidate) < len(original), f'no_savings original={len(original)} candidate={len(candidate)}')
     return len(original) - len(candidate)
 
 
@@ -309,11 +314,11 @@ def build(original, comparator):
             f'jpegtran rc={result.returncode} {result.stderr.decode("utf8", "replace").strip()}')
     new = bytearray(result.stdout)
     new_segs, new_end = split(bytes(new))
-    require(new_end == len(new), 'jpegtran_output_has_trailer')
+    require(new_end == len(new), f'jpegtran_output_has_trailer extra={len(new)-new_end}')
     delta = len(new) - len(head)  # negative when smaller
     old_mpf = [s for s in segs if is_mpf(original, s)]
     new_mpf = [s for s in new_segs if is_mpf(bytes(new), s)]
-    require(len(old_mpf) == len(new_mpf), 'mpf_lost')
+    require(len(old_mpf) == len(new_mpf), f'mpf_lost original={len(old_mpf)} jpegtran={len(new_mpf)}')
     for so, sn in zip(old_mpf, new_mpf):
         old_entries = mpf_entries(original, so)
         frozen = bytes(new)
@@ -325,7 +330,7 @@ def build(original, comparator):
                 continue
             target = base_o + off + delta  # the embedded image moves with the trailer
             new_off = target - base_n
-            require(new_off > 0, 'mpf_offset_underflow')
+            require(new_off > 0, f'mpf_offset_underflow offset={off} saved={-delta}')
             new[field:field+4] = struct.pack(e+'I', new_off)
     candidate = bytes(new) + tail
     verify(original, candidate, comparator)
