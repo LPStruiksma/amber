@@ -87,8 +87,9 @@ def sef_span(tail):
     """Samsung SEF trailer: data blocks, then 'SEFH' directory, uint32 directory length, 'SEFT'.
 
     Directory entries (12 bytes: pad, type, offset back from SEFH, length) locate each data
-    block before SEFH. Returns (start, end) inside tail, None if there is no SEFT footer,
-    or raises with the exact field that did not fit.
+    block before SEFH. Returns the spans (start, end) inside tail of each block and of the
+    directory through SEFT, None if there is no SEFT footer, or raises with the exact field
+    that did not fit. Bytes between blocks are not covered: they go through the normal check.
     """
     if len(tail) < 8 or not tail.endswith(b'SEFT'):
         return None
@@ -98,14 +99,14 @@ def sef_span(tail):
     require(h + 12 <= len(tail) - 8, f'sef_directory_short dir_len={n}')
     count = struct.unpack('<I', tail[h+8:h+12])[0]
     require(h + 12 + 12*count <= len(tail) - 8, f'sef_directory_short count={count} dir_len={n}')
-    first = h
+    spans = [(h, len(tail))]
     for i in range(count):
         _, typ, off, size = struct.unpack('<HHII', tail[h+12+12*i:h+24+12*i])
         block = h - off
         require(0 <= block and block + size <= h,
                 f'sef_block_outside_trailer entry={i} type={typ:#06x} offset={off} size={size} sefh_at={h}')
-        first = min(first, block)
-    return first, len(tail)
+        spans.append((block, block + size))
+    return spans
 
 
 def mp4_end(tail, pos, limit):
@@ -146,7 +147,7 @@ def trailer_parts(raw, segs, end):
     sef = sef_span(tail)
     if sef:
         kinds.append('samsung_sef')
-        spans.append(sef)
+        spans.extend(sef)
     for seg in segs:
         if not is_mpf(raw, seg):
             continue
