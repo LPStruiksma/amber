@@ -1,0 +1,251 @@
+"""Archive shrink: quality-92 re-save and exact-duplicate removal, on generated photos only."""
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from PIL import Image
+
+from tools import archive_shrink as s
+from tools import photo_batch_trailer as trailer
+
+TOOL = str(Path(s.__file__).absolute())
+
+
+def jpeg(seed, quality=98, size=(320, 241), mode='RGB'):
+    image = Image.new('RGB', size)
+    w, h = size
+    # Smooth gradients with mild texture, like a photo (a re-save scores well above MIN_PSNR).
+    image.putdata([((x+seed*7) % 256, (y + (x*y) % 7) % 256, ((x+y)//2 + seed) % 256) for y in range(h) for x in range(w)])
+    if mode != 'RGB':
+        image = image.convert(mode)
+    out = io.BytesIO()
+    exif = Image.Exif()
+    exif[271] = 'SyntheticCam'
+    exif[274] = 6  # orientation must survive untouched
+    image.save(out, format='JPEG', quality=quality, exif=exif.tobytes(), comment=b'synthetic comment')
+    raw = out.getvalue()
+    # Add an XMP segment right after SOI so every kind of metadata is covered.
+    xmp = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>synthetic</x:xmpmeta>'
+    return raw[:2] + b'\xff\xe1' + (len(xmp)+2).to_bytes(2, 'big') + xmp + raw[2:]
+
+
+def segments(raw):
+    segs, _ = trailer.split(raw)
+    return s.metadata(raw, segs)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root/'home'
+        self.home.mkdir()
+        self.state = self.root/'state'
+
+    def write(self, rel, raw):
+        p = self.root/rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw)
+        os.utime(p, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+        return p
+
+    def resave(self, roots, **kw):
+        return s.run_resave(roots, state_dir=self.state, home=self.home, old_patterns=(), **kw)
+
+    def dupes(self, roots, **kw):
+        return s.run_dupes(roots, state_dir=self.state, home=self.home, old_patterns=(), **kw)
+
+    def cli(self, *args, code=0):
+        env = dict(os.environ, HOME=str(self.home))
+        p = subprocess.run([sys.executable, TOOL, *args, '--state-dir', str(self.state),
+                            '--out', str(self.root/'report.json')],
+                           capture_output=True, text=True, timeout=120, env=env, cwd=self.root)
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+        return p
+
+
+class ResaveTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.hi = self.write('a/hi.jpg', jpeg(1))
+        self.grey = self.write('a/sub/grey.JPEG', jpeg(2, mode='L'))
+        self.low = self.write('a/low.jpg', jpeg(3, quality=80))
+        self.motion = self.write('a/motion.jpg', jpeg(4) + b'ftypmp42synthetic-video')
+        self.padded = self.write('a/padded.jpg', jpeg(5) + b'\0' * 64)
+        self.cmyk = self.write('a/cmyk.jpg', jpeg(6, mode='CMYK'))
+        self.png = self.write('a/x.png', b'not a photo')
+
+    def snapshot(self):
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()
+                and self.state not in p.parents}
+
+    def test_dry_run_changes_nothing_and_counts(self):
+        before = self.snapshot()
+        r = self.resave([self.root/'a'])
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.state/s.JOURNAL).exists())
+        self.assertEqual(r['would_replace'], 3)  # hi, grey, padded
+        self.assertGreater(r['would_reclaim_bytes'], 0)
+        self.assertEqual(r['reasons']['already_quality_80'], 1)
+        self.assertEqual(r['reasons']['has_trailer'], 1)
+        self.assertEqual(r['reasons']['unsupported_mode'], 1)
+        refused = {Path(x['path']).name: x['reason'] for x in r['refusals']}
+        self.assertTrue(refused['motion.jpg'].startswith('has_trailer bytes=23'))
+        self.assertEqual(refused['cmyk.jpg'], 'unsupported_mode CMYK')
+
+    def test_apply_keeps_metadata_dates_and_trailer_padding(self):
+        originals = {p: p.read_bytes() for p in (self.hi, self.grey, self.padded)}
+        untouched = {p: p.read_bytes() for p in (self.low, self.motion, self.cmyk, self.png)}
+        r = self.resave([self.root/'a'], apply=True, min_free_bytes=0)
+        self.assertEqual(r['replaced'], 3, r)
+        for p, old in originals.items():
+            new = p.read_bytes()
+            self.assertLess(len(new), len(old))
+            self.assertEqual(segments(new), segments(old))  # EXIF, XMP, comment byte-identical
+            self.assertEqual(p.stat().st_mtime_ns, 1_600_000_000_000_000_000)
+            with Image.open(p) as im:
+                self.assertEqual(abs(s.estimate_quality(im) - 92) <= 2, True)
+                self.assertEqual(im.getexif()[274], 6)
+        self.assertTrue(self.padded.read_bytes().endswith(b'\0' * 64))
+        for p, old in untouched.items():
+            self.assertEqual(p.read_bytes(), old)
+        self.assertEqual(r['reclaimed_bytes'], sum(len(o) - len(p.read_bytes()) for p, o in originals.items()))
+        self.assertEqual([x for x in self.root.rglob('.amber-candidate-*')], [])
+        again = self.resave([self.root/'a'], apply=True, min_free_bytes=0)
+        self.assertEqual((again['replaced'], again['already_done']), (0, 3))
+        self.assertEqual(again['already_checked'], 2)  # trailer and CMYK refusals are journaled
+        self.assertEqual(again['reasons']['already_quality_80'], 1)  # header check, never journaled
+        self.assertEqual(again['total_reclaimed_by_archive_shrink_bytes'], r['reclaimed_bytes'])
+
+    def test_low_psnr_is_refused_and_original_kept(self):
+        old = self.hi.read_bytes()
+        r = self.resave([self.root/'a'], apply=True, min_psnr=99, min_free_bytes=0)
+        self.assertEqual(r['replaced'], 0)
+        self.assertEqual(self.hi.read_bytes(), old)
+        self.assertTrue(any(x['reason'].startswith('psnr_below_minimum') for x in r['refusals']))
+
+    def test_mpf_is_refused(self):
+        raw = jpeg(7)
+        mpf = b'MPF\0' + b'\0' * 16
+        raw = raw[:2] + b'\xff\xe2' + (len(mpf)+2).to_bytes(2, 'big') + mpf + raw[2:]
+        with self.assertRaises(s.PreviewError) as cm:
+            s.resave(raw)
+        self.assertTrue(str(cm.exception).startswith('has_mpf'))
+
+    def test_verify_catches_metadata_and_colour_damage(self):
+        raw = jpeg(8)
+        good, _ = s.resave(raw)
+        bad = good.replace(b'SyntheticCam', b'SyntheticCaX')
+        with self.assertRaises(s.PreviewError) as cm:
+            s.verify(raw, bad)
+        self.assertEqual(str(cm.exception), 'metadata_changed')
+        swapped = io.BytesIO()
+        with Image.open(io.BytesIO(raw)) as im:
+            r, g, b = im.split()
+            Image.merge('RGB', (b, g, r)).save(swapped, format='JPEG', quality=92)
+        body = swapped.getvalue()
+        segs, end = trailer.split(body)
+        first = next(x for x in segs if not trailer.is_metadata(x[0]))
+        fake = b'\xff\xd8' + b''.join(segments(raw)) + body[first[1]-4:end]
+        with self.assertRaises(s.PreviewError) as cm:
+            s.verify(raw, fake)
+        self.assertTrue(str(cm.exception).startswith('psnr_below_minimum'), str(cm.exception))
+
+    def test_interrupted_runs_recover(self):
+        old = self.hi.read_bytes()
+        self.cli('resave', str(self.root/'a'), '--apply', '--interrupt', 'before_rename', code=73)
+        self.assertEqual(self.hi.read_bytes(), old)
+        self.assertEqual(len(list(self.root.rglob('.amber-candidate-*'))), 1)
+        self.cli('resave', str(self.root/'a'), '--apply', '--interrupt', 'after_rename', code=74)
+        self.assertEqual(list(self.root.rglob('.amber-candidate-*')), [])
+        p = self.cli('resave', str(self.root/'a'), '--apply')
+        report = json.loads((self.root/'report.json').read_text())
+        self.assertEqual(report['recovered']['finished'], 1)
+        self.assertEqual(report['recovered']['reset'], 0)
+        self.assertLess(len(self.hi.read_bytes()), len(old))
+        self.assertEqual(segments(self.hi.read_bytes()), segments(old))
+        self.assertIn('Re-saved', p.stdout)
+        self.assertNotIn('hi.jpg', p.stdout)
+
+    def test_limit_and_dry_run_cli(self):
+        p = self.cli('resave', str(self.root/'a'), '--limit', '1')
+        self.assertIn('Dry run', p.stdout)
+        report = json.loads((self.root/'report.json').read_text())
+        self.assertEqual((report['checked'], report['stop_reason']), (1, 'limit'))
+
+
+class DupesTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.enhancer, self.enhanced, self.export = self.root/'enhancer', self.root/'enhanced', self.root/'export'
+        a, b = jpeg(1), jpeg(2)
+        self.files = {
+            'enhancer/a.jpg': a, 'enhanced/a copy.jpg': a, 'export/sub/a.jpg': a,
+            'enhanced/b.jpg': b, 'export/b.jpg': b, 'export/b2.jpg': b,
+            'export/c.mp4': b'\1' * 900, 'export/c (1).mp4': b'\1' * 900,
+            'export/unique.jpg': jpeg(3), 'enhancer/empty': b'', 'export/empty2': b'',
+        }
+        for rel, raw in self.files.items():
+            self.write(rel, raw)
+        self.order = [self.enhancer, self.enhanced, self.export]
+
+    def present(self):
+        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob('*')
+                      if p.is_file() and self.state not in p.parents and self.home not in p.parents)
+
+    def test_owner_folder_priority(self):
+        before = self.present()
+        r = self.dupes(self.order)
+        self.assertEqual(self.present(), before)
+        self.assertEqual((r['groups'], r['would_delete']), (3, 5))
+        r = self.dupes(self.order, apply=True)
+        self.assertEqual(r['deleted'], 5)
+        # AI Photo Enhancer copy wins over all; Already Enhanced wins over the export.
+        self.assertEqual(self.present(), sorted([
+            'enhancer/a.jpg', 'enhanced/b.jpg', 'export/c (1).mp4', 'export/unique.jpg',
+            'enhancer/empty', 'export/empty2']))
+        self.assertEqual(r['freed_bytes'], 2*len(self.files['enhancer/a.jpg']) + 2*len(self.files['enhanced/b.jpg']) + 900)
+        self.assertEqual(r['by_folder'][str(self.export)]['files'], 4)
+        self.assertEqual(r['by_folder'][str(self.enhanced)]['files'], 1)
+        self.assertNotIn(str(self.enhancer), r['by_folder'])
+        journal = [json.loads(x) for x in (self.state/s.JOURNAL).read_text().splitlines()]
+        self.assertEqual(sum(1 for x in journal if x['state'] == 'deleted'), 5)
+
+    def test_hard_links_and_repeated_roots_are_not_duplicates(self):
+        (self.export/'link.jpg').hardlink_to(self.export/'unique.jpg')
+        r = self.dupes([self.export, self.export, self.export/'sub'], apply=True)
+        self.assertTrue((self.export/'link.jpg').exists() and (self.export/'unique.jpg').exists())
+        self.assertEqual(r['deleted'], 2)  # b2 (kept b.jpg) and c.mp4
+
+    def test_changed_copy_is_not_deleted(self):
+        from unittest import mock
+        real = s.full_hash
+        def edited(path):
+            if path.endswith('b2.jpg'):
+                raise s.PreviewError('duplicate_changed')
+            return real(path)
+        with mock.patch.object(s, 'full_hash', edited):
+            r = self.dupes(self.order, apply=True)
+        self.assertTrue((self.export/'b2.jpg').exists())
+        self.assertEqual(len(r['refused']), 1)
+        self.assertIn('duplicate_changed', r['refused'][0]['reason'])
+
+    def test_interrupted_delete_recovers_and_cli_summary_has_no_names(self):
+        self.cli('dupes', *map(str, self.order), '--apply', '--interrupt', 'before_unlink', code=73)
+        p = self.cli('dupes', *map(str, self.order), '--apply')
+        report = json.loads((self.root/'report.json').read_text())
+        self.assertEqual(report['recovered_deletes'], 1)
+        self.assertIn('Deleted', p.stdout)
+        self.assertNotIn('a.jpg', p.stdout)
+        p = self.cli('dupes', *map(str, self.order))
+        self.assertIn('would delete 0', p.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
