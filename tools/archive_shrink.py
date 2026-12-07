@@ -85,7 +85,12 @@ def check_source(raw, quality=QUALITY):
     segs, end = trailer.split(raw)
     tail = raw[end:]
     if tail.strip(b'\0'):
-        raise PreviewError(f'has_trailer bytes={len(tail)} image_end={end}')
+        try:
+            kind, uncovered = trailer.trailer_parts(raw, segs, end)
+        except PreviewError as exc:
+            kind, uncovered = f'unparsed({exc})', None
+        raise PreviewError(f'has_trailer kind={kind} bytes={len(tail)} image_end={end} '
+                           f'{trailer.tail_signature(tail, uncovered)}')
     mpf = [s for s in segs if trailer.is_mpf(raw, s)]
     require(not mpf, f'has_mpf segments={len(mpf)}')
     return segs, end, tail
@@ -253,6 +258,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                       stop_reason='complete',
                       unreadable_processes_during_old_optimizer_check=unreadable)
         reasons = Counter()
+        kinds = Counter()
         for _, entry, info, error in candidate_files(roots):
             if error is not None:
                 report['failures'].append(dict(path=entry.path, error=f'{type(error).__name__}: {error}'))
@@ -316,10 +322,15 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                 report[key[1]] += saved
             elif not reason.startswith('already_quality_'):
                 report['refusals'].append(dict(path=str(path), reason=reason))
+                if reason.startswith('has_trailer kind='):
+                    kind = reason.split(' ')[1][5:]
+                    head = reason.split('head=')[1][:16] if 'head=' in reason else '?'
+                    kinds[f'{kind} head={head}'] += 1
             if progress and report['checked'] % 50 == 0:
                 print(f"... {report['checked']} checked, {report['would_reclaim_bytes' if not apply else 'reclaimed_bytes']/1e6:.0f} MB",
                       file=progress, flush=True)
         report['reasons'] = dict(reasons.most_common())
+        report['trailer_kinds'] = dict(kinds.most_common())
         report['total_reclaimed_by_archive_shrink_bytes'] = journal.total_saved
         report['directory_fsync_unsupported'] = list({e['error']: e for e in pb.DIR_FSYNC_ERRORS}.values())
         report['elapsed_seconds'] = round(time.monotonic() - started, 1)
@@ -453,6 +464,8 @@ def summary(r):
     lines = [f"{verb} {n} photos at quality {r['quality']}, freeing {b/1e9:.2f} GB "
              f"({r['checked']} checked of {r['jpeg_seen']} JPEGs; stop: {r['stop_reason']}).",
              f"Reasons: {r['reasons']}."]
+    if r.get('trailer_kinds'):
+        lines.append(f"Data after the image (refused): {r['trailer_kinds']}.")
     if r['already_done'] or r['already_checked']:
         lines.append(f"Skipped as done in an earlier run: {r['already_done']} re-saved, {r['already_checked']} checked.")
     if r['failures']:

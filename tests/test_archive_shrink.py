@@ -96,7 +96,9 @@ class ResaveTests(Base):
         self.assertEqual(r['reasons']['has_trailer'], 1)
         self.assertEqual(r['reasons']['unsupported_mode'], 1)
         refused = {Path(x['path']).name: x['reason'] for x in r['refusals']}
-        self.assertTrue(refused['motion.jpg'].startswith('has_trailer bytes=23'))
+        self.assertTrue(refused['motion.jpg'].startswith('has_trailer kind=unknown_trailer bytes=23 '), refused['motion.jpg'])
+        self.assertIn('head=6674797', refused['motion.jpg'])  # raw signature kept
+        self.assertEqual(r['trailer_kinds'], {'unknown_trailer head=667479706d703432': 1})
         self.assertEqual(refused['cmyk.jpg'], 'unsupported_mode CMYK')
 
     def test_apply_keeps_metadata_dates_and_trailer_padding(self):
