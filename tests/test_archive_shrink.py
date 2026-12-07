@@ -2,16 +2,18 @@
 import io
 import json
 import os
+import struct
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from PIL import Image
+from PIL import Image, JpegImagePlugin
 
 from tools import archive_shrink as s
 from tools import photo_batch_trailer as trailer
+from tests.test_photo_batch_trailer import mp4, sef_block, sef_tail
 
 TOOL = str(Path(s.__file__).absolute())
 
@@ -30,8 +32,29 @@ def jpeg(seed, quality=98, size=(320, 241), mode='RGB'):
     image.save(out, format='JPEG', quality=quality, exif=exif.tobytes(), comment=b'synthetic comment')
     raw = out.getvalue()
     # Add an XMP segment right after SOI so every kind of metadata is covered.
-    xmp = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>synthetic</x:xmpmeta>'
+    xmp = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x="adobe:ns:meta/">synthetic</x:xmpmeta>'
     return raw[:2] + b'\xff\xe1' + (len(xmp)+2).to_bytes(2, 'big') + xmp + raw[2:]
+
+
+def mpf_photo(seed):
+    """Quality-98 primary with an MPF index pointing at a secondary JPEG after the end marker."""
+    secondary = jpeg(seed+50, size=(64, 48))
+
+    def build(sec_offset, primary_size):
+        tiff = b'II*\0' + struct.pack('<I', 8)
+        ifd = struct.pack('<H', 3) + struct.pack('<HHI4s', 0xb000, 7, 4, b'0100')
+        ifd += struct.pack('<HHII', 0xb001, 4, 1, 2)
+        ifd += struct.pack('<HHII', 0xb002, 7, 32, 8 + 2 + 3*12 + 4) + struct.pack('<I', 0)
+        entries = struct.pack('<IIIHH', 0x030000, primary_size, 0, 0, 0)
+        entries += struct.pack('<IIIHH', 0, len(secondary), sec_offset, 0, 0)
+        app2 = b'MPF\0' + tiff + ifd + entries
+        raw = jpeg(seed)
+        i = raw.index(b'\xff\xdb')
+        return raw[:i] + b'\xff\xe2' + struct.pack('>H', len(app2)+2) + app2 + raw[i:]
+    probe = build(0, 0)
+    base = probe.index(b'MPF\0') + 4
+    raw = build(len(probe) - base, len(probe))
+    return raw + secondary, secondary
 
 
 def segments(raw):
@@ -132,13 +155,44 @@ class ResaveTests(Base):
         self.assertEqual(self.hi.read_bytes(), old)
         self.assertTrue(any(x['reason'].startswith('psnr_below_minimum') for x in r['refusals']))
 
-    def test_mpf_is_refused(self):
-        raw = jpeg(7)
-        mpf = b'MPF\0' + b'\0' * 16
-        raw = raw[:2] + b'\xff\xe2' + (len(mpf)+2).to_bytes(2, 'big') + mpf + raw[2:]
+    def test_known_trailers_are_kept_byte_for_byte(self):
+        for tail in (sef_tail(), mp4(), b'\0' * 8 + sef_tail()):
+            raw = jpeg(7) + tail
+            new, _ = s.resave(raw)
+            self.assertTrue(new.endswith(tail))
+            self.assertLess(len(new), len(raw))
+            self.assertEqual(segments(new), segments(raw))
+            with Image.open(io.BytesIO(raw)) as x, Image.open(io.BytesIO(new)) as y:
+                self.assertEqual(JpegImagePlugin.get_sampling(x), JpegImagePlugin.get_sampling(y))
+
+    def test_mpf_offsets_follow_the_moved_image(self):
+        raw, secondary = mpf_photo(8)
+        new, _ = s.resave(raw)
+        segs, end = trailer.split(new)
+        [mpf] = [x for x in segs if trailer.is_mpf(new, x)]
+        (_, off0, size0, _, base), (_, off1, size1, _, _) = trailer.mpf_entries(new, mpf)
+        self.assertEqual((off0, size0), (0, end))
+        self.assertEqual(new[base+off1:base+off1+size1], secondary)
+        self.assertLess(len(new), len(raw))
+        with Image.open(io.BytesIO(new)) as im:  # Pillow follows the MPF index
+            self.assertEqual(im.format, 'MPO')
+            im.seek(1)
+            self.assertEqual(im.size, (64, 48))
+        # A wrong offset is caught by the independent verify.
+        field = trailer.mpf_entries(new, mpf)[1][0]
+        bad = new[:field] + struct.pack('<I', off1 + 1) + new[field+4:]
+        with self.assertRaises(s.PreviewError):
+            s.verify(raw, bad)
+
+    def test_stale_pointers_and_unknown_data_stay_refused(self):
+        mpv2 = sef_tail(data=sef_block(0x0a30, b'MotionPhoto_Data', b'mpv2' + struct.pack('>II', 100, 200)),
+                        typ=0x0a30)
         with self.assertRaises(s.PreviewError) as cm:
-            s.resave(raw)
-        self.assertTrue(str(cm.exception).startswith('has_mpf'))
+            s.resave(jpeg(9) + mpv2)
+        self.assertIn('kind=refused(sef_absolute_video_offset', str(cm.exception))
+        with self.assertRaises(s.PreviewError) as cm:
+            s.resave(jpeg(9) + b'\x07junk' + sef_tail())
+        self.assertTrue(str(cm.exception).startswith('has_trailer kind=samsung_sef+unknown_trailer'), str(cm.exception))
 
     def test_verify_catches_metadata_and_colour_damage(self):
         raw = jpeg(8)
