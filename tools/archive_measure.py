@@ -43,6 +43,8 @@ except ImportError:
     import photo_batch_trailer as trailer
 
 JPEG_EXT = ('.jpg', '.jpeg')
+# Larger photos are counted, not re-saved: decoding a 200 MP photo twice can exhaust phone memory.
+MAX_RESAVE_PIXELS = 50_000_000
 # IJG standard luminance table (Annex K); order does not matter for the sum used below.
 STD_LUMA = (16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
             14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
@@ -75,9 +77,15 @@ def trailer_bytes(raw):
     return len(raw) - end
 
 
+class TooLarge(Exception):
+    pass
+
+
 def resave(raw, quality):
     """Return (new total bytes, PSNR dB, estimated source quality)."""
     with Image.open(io.BytesIO(raw)) as im:
+        if im.width * im.height > MAX_RESAVE_PIXELS:
+            raise TooLarge(f'{im.width}x{im.height} over {MAX_RESAVE_PIXELS} pixels')
         im.load()
         source_q = estimate_quality(im)
         options = dict(format='JPEG', quality=quality, optimize=True, progressive=True,
@@ -108,6 +116,8 @@ def measure(roots, *, sample=300, qualities=(92, 85), duplicates=True, progress=
     by_ext = defaultdict(lambda: [0, 0])
     sizes = defaultdict(list)
     jpegs = []
+    seen = set()  # (st_dev, st_ino): overlapping roots, aliases and hard links count once
+    aliased = 0
     for root in roots:
         root = Path(root)
         for entry in entries(root):
@@ -118,6 +128,11 @@ def measure(roots, *, sample=300, qualities=(92, 85), duplicates=True, progress=
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
+            key = (info.st_dev, info.st_ino)
+            if key in seen:
+                aliased += 1
+                continue
+            seen.add(key)
             ext = os.path.splitext(entry.name)[1].lower() or '(none)'
             by_ext[ext][0] += 1
             by_ext[ext][1] += info.st_size
@@ -152,27 +167,35 @@ def measure(roots, *, sample=300, qualities=(92, 85), duplicates=True, progress=
                      not_smaller=0, psnr=[]) for q in qualities}
     source_q = Counter()
     reasons = Counter()
+    too_large = 0
     for i, (path, size) in enumerate(picked, 1):
         try:
             raw = Path(path).read_bytes()
-            for q in qualities:
-                new, score, sq = resave(raw, q)
-                r = per_q[q]
-                r['photos'] += 1
-                r['original_bytes'] += len(raw)
-                if sq is not None and sq <= q:
-                    r['would_skip_low_quality'] += 1
-                elif new >= len(raw):
-                    r['not_smaller'] += 1
-                else:
-                    r['saved_bytes'] += len(raw) - new
-                    r['psnr'].append(score)
-            source_q[(sq // 5 * 5) if sq is not None else 'unknown'] += 1
+            # Every quality first; a photo counts for all of them or for none, so the
+            # per-quality samples stay the same photos.
+            results = [(q, *resave(raw, q)) for q in qualities]
+        except TooLarge:
+            too_large += 1
+            continue
         except Exception as exc:  # one photo failing must not stop the measurement
             code = type(exc).__name__
             reasons[code] += 1
             errors.append(dict(stage='resave', path=path, error=f'{code}: {exc}',
                                trace=traceback.format_exc()))
+            continue
+        for q, new, score, sq in results:
+            r = per_q[q]
+            r['photos'] += 1
+            r['original_bytes'] += len(raw)
+            if sq is not None and sq <= q:
+                r['would_skip_low_quality'] += 1
+            elif new >= len(raw):
+                r['not_smaller'] += 1
+            else:
+                r['saved_bytes'] += len(raw) - new
+                r['psnr'].append(score)
+        sq = results[0][3]
+        source_q[(sq // 5 * 5) if sq is not None else 'unknown'] += 1
         if progress and i % 50 == 0:
             print(f'... {i}/{len(picked)} sample photos', file=progress, flush=True)
 
@@ -191,7 +214,8 @@ def measure(roots, *, sample=300, qualities=(92, 85), duplicates=True, progress=
         total_gb=round(sum(v[1] for v in by_ext.values()) / 1e9, 2),
         jpeg_files=len(jpegs), jpeg_gb=round(jpeg_bytes / 1e9, 2),
         duplicates=dict(dup, gb_freed=round(dup['bytes_freed'] / 1e9, 2)) if duplicates else None,
-        sample_photos=len(picked), source_quality_estimate=dict(sorted(source_q.items(), key=str)),
+        same_file_seen_again=aliased, sample_photos=len(picked), sample_too_large_skipped=too_large,
+        source_quality_estimate=dict(sorted(source_q.items(), key=str)),
         lossy=lossy, error_counts=dict(reasons), errors=errors,
         elapsed_seconds=round(time.monotonic() - started, 1))
 
@@ -207,7 +231,7 @@ def summary(r):
                      f"{x['estimated_all_jpeg_saved_gb']} GB for all JPEGs; skipped {x['would_skip_low_quality']} "
                      f"already-low-quality, {x['not_smaller']} not smaller; PSNR median {x['psnr_median']} dB, "
                      f"lowest {x['psnr_lowest']} dB.")
-    lines.append(f"Sample: {r['sample_photos']} photos; estimated source quality: {r['source_quality_estimate']}.")
+    lines.append(f"Sample: {r['sample_photos']} photos ({r['sample_too_large_skipped']} over 50 MP not re-saved); estimated source quality: {r['source_quality_estimate']}.")
     if r['errors']:
         lines.append(f"Errors: {len(r['errors'])} ({r['error_counts']}); full text in the JSON file.")
     return '\n'.join(lines)

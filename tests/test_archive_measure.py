@@ -68,6 +68,35 @@ class ArchiveMeasureTests(unittest.TestCase):
         self.assertIn('Traceback', err['trace'])
         self.assertEqual(sum(r['error_counts'].values()), 1)
 
+    def test_overlapping_and_repeated_roots_count_each_file_once(self):
+        a = self.root/'export'
+        once = m.measure([a], sample=0, qualities=(92,))
+        twice = m.measure([a, a/'sub', a, Path(str(a) + '/.')], sample=0, qualities=(92,))
+        for key in ('jpeg_files', 'jpeg_gb', 'total_gb'):
+            self.assertEqual(twice[key], once[key], key)
+        self.assertEqual(twice['duplicates']['extra_files'], once['duplicates']['extra_files'])
+        self.assertGreater(twice['same_file_seen_again'], 0)
+        os_link = a/'hardlink.jpg'
+        os_link.hardlink_to(a/'hi1.jpg')
+        linked = m.measure([a], sample=0, qualities=(92,))
+        self.assertEqual(linked['duplicates']['extra_files'], once['duplicates']['extra_files'])
+
+    def test_samples_stay_aligned_and_huge_photos_are_skipped(self):
+        from unittest import mock
+        real = m.resave
+        def flaky(raw, q):
+            if q == 85 and raw == jpeg(1):
+                raise ValueError('synthetic failure at 85 only')
+            return real(raw, q)
+        with mock.patch.object(m, 'resave', flaky):
+            r = m.measure([self.root/'export'], sample=0, qualities=(92, 85))
+        self.assertEqual(r['lossy']['92']['photos'], r['lossy']['85']['photos'])
+        self.assertEqual(r['error_counts'].get('ValueError'), 1)
+        with mock.patch.object(m, 'MAX_RESAVE_PIXELS', 1000):
+            r = m.measure([self.root/'export'], sample=0, qualities=(92,))
+        self.assertEqual(r['sample_too_large_skipped'], 4)
+        self.assertEqual(r['lossy']['92']['photos'], 0)
+
     def test_quality_estimate(self):
         for q in (60, 85, 92, 98):
             with Image.open(io.BytesIO(jpeg(5, quality=q))) as im:
