@@ -95,6 +95,9 @@ class ArchiveMeasureTests(unittest.TestCase):
         with mock.patch.object(m, 'MAX_RESAVE_PIXELS', 1000):
             r = m.measure([self.root/'export'], sample=0, qualities=(92,))
         self.assertEqual(r['sample_too_large_skipped'], 4)
+        skipped = [e for e in r['errors'] if e['stage'] == 'too_large']
+        self.assertEqual(len(skipped), 4)
+        self.assertTrue(all(e['path'] and e['error'].startswith('TooLarge: 320x241 over 1000 pixels') for e in skipped))
         self.assertEqual(r['lossy']['92']['photos'], 0)
 
     def test_quality_estimate(self):

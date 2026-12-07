@@ -174,8 +174,9 @@ def measure(roots, *, sample=300, qualities=(92, 85), duplicates=True, progress=
             # Every quality first; a photo counts for all of them or for none, so the
             # per-quality samples stay the same photos.
             results = [(q, *resave(raw, q)) for q in qualities]
-        except TooLarge:
+        except TooLarge as exc:
             too_large += 1
+            errors.append(dict(stage='too_large', path=path, error=f'TooLarge: {exc}'))
             continue
         except Exception as exc:  # one photo failing must not stop the measurement
             code = type(exc).__name__
@@ -232,8 +233,9 @@ def summary(r):
                      f"already-low-quality, {x['not_smaller']} not smaller; PSNR median {x['psnr_median']} dB, "
                      f"lowest {x['psnr_lowest']} dB.")
     lines.append(f"Sample: {r['sample_photos']} photos ({r['sample_too_large_skipped']} over 50 MP not re-saved); estimated source quality: {r['source_quality_estimate']}.")
-    if r['errors']:
-        lines.append(f"Errors: {len(r['errors'])} ({r['error_counts']}); full text in the JSON file.")
+    failed = [e for e in r['errors'] if e['stage'] != 'too_large']
+    if failed:
+        lines.append(f"Errors: {len(failed)} ({r['error_counts']}); full text in the JSON file.")
     return '\n'.join(lines)
 
 
