@@ -20,7 +20,8 @@ Two commands. Both are dry runs unless --apply is given.
                      modes, over 50 MP, quality already 92 or lower, not smaller, or a
                      re-save scoring under --min-psnr dB against the decoded original.
 
-  dupes FOLDER...    Delete exact duplicates (same size and SHA-256). One copy is kept per
+  dupes FOLDER...    Delete exact duplicate photos and videos (same size and SHA-256;
+                     other files such as JSON or HTML sidecars are never touched). One copy is kept per
                      group: the one in the earliest folder on the command line, then the
                      first path in sorted order. Hard links and the same file reached
                      twice count once and are never deleted. Right before each delete
@@ -63,6 +64,10 @@ QUALITY = 92  # owner decision 2026-12-07 20:29Z; same as the original V7 optimi
 MIN_PSNR = 36.0  # sample lowest at 92 was 38.1 dB; a broken re-save scores far lower
 MAX_PIXELS = 50_000_000
 JPEG_EXT = ('.jpg', '.jpeg')
+# Owner words 2026-12-07 20:31Z: "if a media file is ...". Only photos and videos are
+# ever deleted as duplicates; sidecars (JSON, HTML) in exports stay.
+MEDIA_EXT = ('.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.gif', '.bmp', '.tif', '.tiff', '.dng',
+             '.mp4', '.mov', '.m4v', '.3gp', '.mkv', '.webm', '.avi')
 ADOBE = 0xee
 SKIP_RULES = 'resave-q92-v1'
 JOURNAL = 'archive_journal.jsonl'
@@ -331,7 +336,7 @@ def duplicate_groups(roots, errors):
         if error is not None:
             errors.append(dict(stage='stat', path=entry.path, error=f'{type(error).__name__}: {error}'))
             continue
-        if info.st_size:
+        if info.st_size and os.path.splitext(entry.name)[1].lower() in MEDIA_EXT:
             by_size[info.st_size].append((index, entry.path))
     groups = []
     for size, items in by_size.items():
@@ -434,7 +439,9 @@ def summary(r):
         verb = 'Deleted' if r['mode'] == 'apply' else 'Dry run: --apply would delete'
         n, b = ((r['deleted'], r['freed_bytes']) if r['mode'] == 'apply' else
                 (r['would_delete'], r['would_free_bytes']))
-        lines = [f"{verb} {n} duplicate copies, {b/1e9:.2f} GB ({r['groups']} groups; one copy of each kept)."]
+        lines = [f"{verb} {n} duplicate copies, {b/1e9:.2f} GB ({r['groups']} groups; one copy of each kept).",
+                 'Kept copy comes from the first folder in this order: ' +
+                 ' > '.join(os.path.basename(x) for x in r['roots']) + '.']
         for i, (folder, x) in enumerate(sorted(r['by_folder'].items(), key=lambda kv: -kv[1]['bytes']), 1):
             lines.append(f"  folder {i} ({os.path.basename(folder)}): {x['files']} copies, {x['bytes']/1e9:.2f} GB")
         if r['refused'] or r['errors']:

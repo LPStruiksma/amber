@@ -190,6 +190,7 @@ class DupesTests(Base):
             'enhanced/b.jpg': b, 'export/b.jpg': b, 'export/b2.jpg': b,
             'export/c.mp4': b'\1' * 900, 'export/c (1).mp4': b'\1' * 900,
             'export/unique.jpg': jpeg(3), 'enhancer/empty': b'', 'export/empty2': b'',
+            'export/meta.json': b'{"same": 1}', 'enhanced/meta.json': b'{"same": 1}',
         }
         for rel, raw in self.files.items():
             self.write(rel, raw)
@@ -209,7 +210,7 @@ class DupesTests(Base):
         # AI Photo Enhancer copy wins over all; Already Enhanced wins over the export.
         self.assertEqual(self.present(), sorted([
             'enhancer/a.jpg', 'enhanced/b.jpg', 'export/c (1).mp4', 'export/unique.jpg',
-            'enhancer/empty', 'export/empty2']))
+            'enhancer/empty', 'export/empty2', 'export/meta.json', 'enhanced/meta.json']))
         self.assertEqual(r['freed_bytes'], 2*len(self.files['enhancer/a.jpg']) + 2*len(self.files['enhanced/b.jpg']) + 900)
         self.assertEqual(r['by_folder'][str(self.export)]['files'], 4)
         self.assertEqual(r['by_folder'][str(self.enhanced)]['files'], 1)
@@ -242,6 +243,7 @@ class DupesTests(Base):
         report = json.loads((self.root/'report.json').read_text())
         self.assertEqual(report['recovered_deletes'], 1)
         self.assertIn('Deleted', p.stdout)
+        self.assertIn('first folder in this order: enhancer > enhanced > export', p.stdout)
         self.assertNotIn('a.jpg', p.stdout)
         p = self.cli('dupes', *map(str, self.order))
         self.assertIn('would delete 0', p.stdout)
