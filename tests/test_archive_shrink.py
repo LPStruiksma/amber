@@ -155,6 +155,19 @@ class ResaveTests(Base):
         self.assertEqual(self.hi.read_bytes(), old)
         self.assertTrue(any(x['reason'].startswith('psnr_below_minimum') for x in r['refusals']))
 
+    def test_skips_under_older_rules_are_checked_again(self):
+        sef = self.write('a/sef.jpg', jpeg(10) + sef_tail())
+        info = sef.stat()
+        old = dict(stat=[info.st_dev, info.st_ino, info.st_size, info.st_mode & 0o7777, info.st_mtime_ns,
+                         info.st_ctime_ns, info.st_nlink], sha256='x')
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state/s.JOURNAL).write_text(json.dumps(dict(
+            path=str(sef), state='skipped', reason='has_trailer kind=samsung_sef bytes=1', old=old,
+            rules='resave-q92-v1')) + '\n')
+        r = self.resave([self.root/'a'])
+        self.assertEqual(r['already_checked'], 0)
+        self.assertEqual(r['would_replace'], 4)  # hi, grey, padded and the retried SEF photo
+
     def test_known_trailers_are_kept_byte_for_byte(self):
         for tail in (sef_tail(), mp4(), b'\0' * 8 + sef_tail()):
             raw = jpeg(7) + tail

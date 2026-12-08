@@ -73,7 +73,9 @@ JPEG_EXT = ('.jpg', '.jpeg')
 MEDIA_EXT = ('.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.gif', '.bmp', '.tif', '.tiff', '.dng',
              '.mp4', '.mov', '.m4v', '.3gp', '.mkv', '.webm', '.avi')
 ADOBE = 0xee
-SKIP_RULES = 'resave-q92-v1'
+# Skips journaled under other rules are checked again. v2: identified trailers (SEF, Motion
+# Photo, MPF) are now kept, so photos skipped as has_trailer under v1 are retried.
+SKIP_RULES = 'resave-q92-v2'
 JOURNAL = 'archive_journal.jsonl'
 
 
