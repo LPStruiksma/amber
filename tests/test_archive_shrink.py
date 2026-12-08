@@ -288,6 +288,21 @@ class AndroidStorageTests(Base):
         self.assertIn('could not confirm: 1', s.summary(r))
         del real
 
+    def test_recovery_keeps_the_full_detail_of_a_failed_commit(self):
+        from unittest import mock
+        from tools import photo_batch as pb
+        self.cli('resave', str(self.root/'a'), '--apply', '--interrupt', 'after_rename', code=74)
+        def mismatch(journal, row, source):
+            raise pb.Refused('ambiguous_replacement', path=str(source), final=dict(sha256='f'), expected=row['new'])
+        with mock.patch.object(pb, 'commit', mismatch):
+            self.resave([self.root/'a'], apply=True, min_free_bytes=0)
+        rows = [json.loads(x) for x in (self.state/s.JOURNAL).read_text().splitlines()]
+        [row] = [x for x in rows if x['state'] == 'abandoned']
+        self.assertEqual(row['reason'], 'commit_failed: ambiguous_replacement')
+        self.assertEqual(row['detail']['final'], dict(sha256='f'))
+        self.assertEqual(row['detail']['expected']['sha256'], row['new']['sha256'])
+        self.assertIn('Traceback', row['trace'])
+
 
 class DupesTests(Base):
     def setUp(self):

@@ -402,7 +402,8 @@ def recover(journal):
                 # Record it instead of stopping every later run (phone 2026-12-08).
                 record = journal.write(dict(path=path_s, state='abandoned', reason=f'commit_failed: {exc}',
                                             old=row['old'], new=row['new'], current=current,
-                                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()))
+                                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc(),
+                                            detail=getattr(exc, 'detail', None)))
                 outcome['abandoned'].append(dict(path=path_s, reason=record['reason'], current=current))
                 continue
             outcome['finished'] += 1
