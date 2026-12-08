@@ -235,7 +235,7 @@ def swap(journal, path, min_psnr, interrupt=None):
     if interrupt == 'after_preparing':
         os._exit(75)
     try:
-        raw = codec.read_source(path)
+        raw = pb.stable_read(path)
         require(hashlib.sha256(raw).hexdigest() == old['sha256'], 'source_changed')
         data, source_q = resave(raw, QUALITY, min_psnr)
     except PreviewError as exc:
@@ -262,7 +262,7 @@ def swap(journal, path, min_psnr, interrupt=None):
         raise
     row = journal.write(dict(row, state='prepared', new=new, source_quality=source_q))
     try:
-        source_bytes, cand_bytes = codec.read_source(path), codec.read_source(candidate)
+        source_bytes, cand_bytes = pb.stable_read(path), pb.stable_read(candidate)
         require(hashlib.sha256(source_bytes).hexdigest() == old['sha256'] and
                 pb.same_file(pb.binding(path), old), 'source_changed_before_replace')
         require(hashlib.sha256(cand_bytes).hexdigest() == new['sha256'], 'candidate_changed')
@@ -298,6 +298,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
     unreadable = pb.check_old_optimizer(home, old_patterns)
     started = time.monotonic()
     pb.DIR_FSYNC_ERRORS.clear()
+    pb.BINDING_RETRIES.clear()
     with pb.run_lock(state_dir):
         journal = pb.Journal(state_dir/JOURNAL, read_only=not apply)
         recovered = pb.recover(journal) if apply else pb.pending_recovery(journal)
@@ -354,7 +355,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                     reason, saved = swap(journal, path, min_psnr, interrupt=interrupt)
                 else:
                     try:
-                        raw = codec.read_source(path)
+                        raw = pb.stable_read(path)
                         data, _ = resave(raw, QUALITY, min_psnr)
                         reason, saved = f'resaved_q{QUALITY}', len(raw) - len(data)
                     except PreviewError as exc:
@@ -383,6 +384,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
         report['reasons'] = dict(reasons.most_common())
         report['trailer_kinds'] = dict(kinds.most_common())
         report['total_reclaimed_by_archive_shrink_bytes'] = journal.total_saved
+        report['binding_retries'] = list(pb.BINDING_RETRIES)
         report['directory_fsync_unsupported'] = list({e['error']: e for e in pb.DIR_FSYNC_ERRORS}.values())
         report['elapsed_seconds'] = round(time.monotonic() - started, 1)
         report['status'] = 'ok' if not report['failures'] else 'ok_with_failures'
@@ -513,14 +515,20 @@ def summary(r):
     verb = 'Re-saved' if apply else 'Dry run: --apply would re-save'
     n, b = (r['replaced'], r['reclaimed_bytes']) if apply else (r['would_replace'], r['would_reclaim_bytes'])
     lines = [f"{verb} {n} photos at quality {r['quality']}, freeing {b/1e9:.2f} GB "
-             f"({r['checked']} checked of {r['jpeg_seen']} JPEGs; stop: {r['stop_reason']}).",
+             f"({r['checked']} above quality {r['quality']} checked; {r['jpeg_seen']} JPEGs seen in total; "
+             f"stop: {r['stop_reason']}).",
              f"Reasons: {r['reasons']}."]
     if r.get('trailer_kinds'):
         lines.append(f"Data after the image (refused): {r['trailer_kinds']}.")
     if r['already_done'] or r['already_checked']:
         lines.append(f"Skipped as done in an earlier run: {r['already_done']} re-saved, {r['already_checked']} checked.")
+    rec = r.get('recovered') or {}
+    if rec.get('finished') or rec.get('abandoned'):
+        lines.append(f"Finished from an earlier run: {rec.get('finished', 0)}; could not confirm: {len(rec.get('abandoned') or [])}.")
     if r['failures']:
-        lines.append(f"Failures: {len(r['failures'])}; full text in the JSON file.")
+        groups = Counter(f['error'][:80] for f in r['failures'])
+        lines.append(f"Failures: {len(r['failures'])}; full text in the JSON file. Most common: "
+                     + '; '.join(f'{n}x {e}' for e, n in groups.most_common(5)))
     if apply:
         lines.append(f"Archive shrink total so far: {r['total_reclaimed_by_archive_shrink_bytes']/1e9:.2f} GB.")
     return '\n'.join(lines)
