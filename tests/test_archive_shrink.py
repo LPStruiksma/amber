@@ -249,6 +249,46 @@ class ResaveTests(Base):
         self.assertEqual((report['checked'], report['stop_reason']), (1, 'limit'))
 
 
+class AndroidStorageTests(Base):
+    """Phone 2026-12-08: FUSE storage reported a file's times late right after os.utime."""
+
+    def setUp(self):
+        super().setUp()
+        self.hi = self.write('a/hi.jpg', jpeg(1))
+
+    def test_late_times_are_retried_and_counted(self):
+        from unittest import mock
+        from tools import photo_batch as pb
+        real, calls = pb.codec.read_source, []
+
+        def flaky(path):
+            calls.append(path)
+            if len(calls) % 3 == 0 and len(calls) < 12:  # every third read flaps, as on the phone
+                raise pb.codec.PreviewError('source_changed')
+            return real(path)
+        with mock.patch.object(pb.codec, 'read_source', flaky), mock.patch.object(pb.time, 'sleep'):
+            r = self.resave([self.root/'a'], apply=True, min_free_bytes=0)
+        self.assertEqual((r['replaced'], r['failures']), (1, []), (r['reasons'], r['refusals']))
+        self.assertTrue(r['binding_retries'])
+
+    def test_recovery_does_not_stop_on_a_failed_commit(self):
+        from unittest import mock
+        from tools import photo_batch as pb
+        self.cli('resave', str(self.root/'a'), '--apply', '--interrupt', 'after_rename', code=74)
+        real = pb.commit
+        def failing(journal, row, source):
+            raise pb.codec.PreviewError('source_changed')
+        with mock.patch.object(pb, 'commit', failing):
+            r = self.resave([self.root/'a'], apply=True, min_free_bytes=0)
+        self.assertEqual(len(r['recovered']['abandoned']), 1)
+        self.assertIn('commit_failed: source_changed', r['recovered']['abandoned'][0]['reason'])
+        self.assertEqual(r['already_done'] + r['replaced'], 0)
+        self.assertEqual(r['reasons'].get('already_quality_92', 0) + r['reasons'].get('already_quality_91', 0)
+                         + r['reasons'].get('already_quality_93', 0), 1)  # re-saved file is not re-saved again
+        self.assertIn('could not confirm: 1', s.summary(r))
+        del real
+
+
 class DupesTests(Base):
     def setUp(self):
         super().setUp()

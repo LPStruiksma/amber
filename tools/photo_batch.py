@@ -84,8 +84,35 @@ def fields(s):
             s.st_ctime_ns, s.st_nlink]
 
 
+# Android shared storage (FUSE) can report a file's times a moment late, e.g. right after
+# os.utime, so one read sees them change. Seen on the phone 2026-12-08 (archive_shrink run:
+# commit and recovery raised source_changed). A stable read is retried, never assumed.
+BINDING_ATTEMPTS = 5
+BINDING_RETRIES = []  # (path, attempt, error) of every retried read, kept in reports
+
+
 def binding(path):
-    """Stat plus full SHA256, refusing if the file changes while it is read."""
+    """Stat plus full SHA256, refusing if the file changes on every attempt to read it."""
+    return stable(_binding_once, path)
+
+
+def stable_read(path):
+    """codec.read_source with the same retry for late-reported times."""
+    return stable(codec.read_source, path)
+
+
+def stable(read, path):
+    for attempt in range(1, BINDING_ATTEMPTS + 1):
+        try:
+            return read(path)
+        except codec.PreviewError as exc:
+            if str(exc) != 'source_changed' or attempt == BINDING_ATTEMPTS:
+                raise
+            BINDING_RETRIES.append(dict(path=str(path), attempt=attempt, error=str(exc)))
+            time.sleep(0.2 * 2 ** (attempt - 1))
+
+
+def _binding_once(path):
     before = path.lstat()
     codec.require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_ino > 0,
                   'ambiguous_file')
@@ -368,7 +395,16 @@ def recover(journal):
             outcome['reset'] += 1
             continue
         if not cand_exists and current and 'sha256' in current and relocated(current, row['new']):
-            commit(journal, row, source)
+            try:
+                commit(journal, row, source)
+            except codec.PreviewError as exc:
+                # The new file is in place and verified by content; only the final check failed.
+                # Record it instead of stopping every later run (phone 2026-12-08).
+                record = journal.write(dict(path=path_s, state='abandoned', reason=f'commit_failed: {exc}',
+                                            old=row['old'], new=row['new'], current=current,
+                                            error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()))
+                outcome['abandoned'].append(dict(path=path_s, reason=record['reason'], current=current))
+                continue
             outcome['finished'] += 1
             continue
         if cand_exists:
