@@ -15,8 +15,11 @@ Two commands. Both are dry runs unless --apply is given.
                      date and mode stay the same. The swap reuses the photo command's
                      durable journal, full-hash checks right before the rename, atomic
                      same-folder rename and crash recovery.
-                     Refused, original untouched: photos with data after the image
-                     (Motion Photo, Samsung SEF, MPF images), MPF, CMYK or other colour
+                     Data after the image (Samsung SEF, Motion Photo video, MPF images)
+                     is kept byte-for-byte when every byte of it is identified, with MPF
+                     offsets moved to the same images (as the lossless camera path).
+                     Refused, original untouched: unidentified data after the image, stale
+                     absolute pointers (SEF mpv2, Google primary length), CMYK or other colour
                      modes, over 50 MP, quality already 92 or lower, not smaller, or a
                      re-save scoring under --min-psnr dB against the decoded original.
 
@@ -39,11 +42,12 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import sys
 import time
 import traceback
 
-from PIL import Image
+from PIL import Image, JpegImagePlugin
 
 try:
     from . import photo_batch as pb
@@ -81,30 +85,69 @@ def metadata(raw, segs):
 
 
 def check_source(raw, quality=QUALITY):
-    """Structure checks before any decoding. Returns (segments, end, zero tail)."""
+    """Structure checks before any decoding. Returns (segments, end, tail).
+
+    Data after the image is kept byte-for-byte only when every non-zero byte is identified
+    (Samsung SEF blocks, MPF-indexed images, MP4 video; photo_batch_trailer.trailer_parts) and
+    nothing holds an absolute pointer the smaller image would make stale (SEF mpv2 video offset,
+    Google Container primary Item:Length). Same rules as the lossless camera-photo path.
+    """
     segs, end = trailer.split(raw)
     tail = raw[end:]
-    if tail.strip(b'\0'):
-        raise PreviewError(f'has_trailer bytes={len(tail)} image_end={end}')
-    mpf = [s for s in segs if trailer.is_mpf(raw, s)]
-    require(not mpf, f'has_mpf segments={len(mpf)}')
+    has_mpf = any(trailer.is_mpf(raw, s) for s in segs)
+    if tail.strip(b'\0') or has_mpf:
+        try:
+            kind, uncovered = trailer.trailer_parts(raw, segs, end)
+        except PreviewError as exc:
+            raise PreviewError(f'has_trailer kind=refused({exc}) bytes={len(tail)} image_end={end} '
+                               f'{trailer.tail_signature(tail)}') from exc
+        if uncovered:
+            raise PreviewError(f'has_trailer kind={kind} bytes={len(tail)} image_end={end} '
+                               f'{trailer.tail_signature(tail, uncovered)}')
+        stale = trailer.xmp_primary_length(raw, segs)
+        require(stale is None, f'{stale} image_end={end}')
     return segs, end, tail
+
+
+def rewrite_mpf(raw, segs, end, candidate):
+    """Point every MPF entry of the candidate at the same embedded image, which moved with the
+    trailer, and set the primary size to the new primary length (as photo_batch_trailer.build)."""
+    new = bytearray(candidate)
+    new_segs, new_end = trailer.split(candidate)
+    old_mpf = [s for s in segs if trailer.is_mpf(raw, s)]
+    new_mpf = [s for s in new_segs if trailer.is_mpf(candidate, s)]
+    require(len(old_mpf) == len(new_mpf), f'mpf_lost original={len(old_mpf)} candidate={len(new_mpf)}')
+    for so, sn in zip(old_mpf, new_mpf):
+        for (_, off, size, _, base_o), (field, _, _, e, base_n) in zip(
+                trailer.mpf_entries(raw, so), trailer.mpf_entries(candidate, sn)):
+            if off == 0:
+                require(size == end, f'mpf_primary_size_unexpected size={size} image_end={end}')
+                new[field-4:field] = struct.pack(e+'I', new_end)
+                continue
+            new_off = new_end + (base_o + off - end) - base_n
+            require(new_off > 0, f'mpf_offset_underflow offset={off}')
+            new[field:field+4] = struct.pack(e+'I', new_off)
+    return bytes(new)
 
 
 def resave(raw, quality=QUALITY, min_psnr=MIN_PSNR):
     """Return the quality-92 candidate bytes, or raise PreviewError with the exact reason."""
     segs, end, tail = check_source(raw, quality)
     with Image.open(io.BytesIO(raw)) as im:
-        require(im.format == 'JPEG', f'not_jpeg format={im.format}')
+        require(im.format in ('JPEG', 'MPO'), f'not_jpeg format={im.format}')
         require(im.width * im.height <= MAX_PIXELS, f'too_large {im.width}x{im.height} over {MAX_PIXELS} pixels')
         require(im.mode in ('RGB', 'L'), f'unsupported_mode {im.mode}')
         source_q = estimate_quality(im)
         require(source_q is not None, 'no_quantization_table')
         require(source_q > quality, f'already_quality_{source_q}')
         im.load()
+        # Same chroma subsampling as the original ('keep' refuses MPO files, so read it out).
+        options = {}
+        if im.mode != 'L':  # greyscale has no chroma
+            options['subsampling'] = JpegImagePlugin.get_sampling(im)
+            require(options['subsampling'] != -1, f'unknown_subsampling layers={getattr(im, "layer", None)}')
         out = io.BytesIO()
-        im.save(out, format='JPEG', quality=quality, optimize=True, progressive=True,
-                subsampling='keep')
+        im.save(out, format='JPEG', quality=quality, optimize=True, progressive=True, **options)
     new = out.getvalue()
     new_segs, new_end = trailer.split(new)
     require(new_end == len(new), f'encoder_output_has_trailer extra={len(new)-new_end}')
@@ -114,6 +157,8 @@ def resave(raw, quality=QUALITY, min_psnr=MIN_PSNR):
     require(all(not trailer.is_metadata(s[0]) for s in new_segs[first:]), 'encoder_metadata_after_tables')
     body = new[new_segs[first][1]-4:new_end]
     candidate = b'\xff\xd8' + b''.join(metadata(raw, segs)) + body + tail
+    if any(trailer.is_mpf(raw, s) for s in segs):
+        candidate = rewrite_mpf(raw, segs, end, candidate)
     verify(raw, candidate, quality, min_psnr)
     return candidate, source_q
 
@@ -123,8 +168,17 @@ def verify(original, candidate, quality=QUALITY, min_psnr=MIN_PSNR):
     segs_o, end_o = trailer.split(original)
     segs_n, end_n = trailer.split(candidate)
     require(candidate[end_n:] == original[end_o:], 'tail_changed')
-    require(metadata(candidate, segs_n) == metadata(original, segs_o), 'metadata_changed')
-    require(not any(trailer.is_mpf(candidate, s) for s in segs_n), 'has_mpf')
+    mo = [s for s in segs_o if trailer.is_metadata(s[0]) and s[0] != ADOBE]
+    mn = [s for s in segs_n if trailer.is_metadata(s[0]) and s[0] != ADOBE]
+    require(len(mo) == len(mn), f'metadata_changed count original={len(mo)} candidate={len(mn)}')
+    for i, (a, b) in enumerate(zip(mo, mn)):
+        require(a[0] == b[0], f'metadata_changed index={i} marker={a[0]:#04x}/{b[0]:#04x}')
+        if trailer.is_mpf(original, a):
+            require(trailer.is_mpf(candidate, b), f'metadata_changed mpf_lost index={i}')
+            # Equal except offsets and primary size; every embedded image byte-identical.
+            trailer.compare_mpf(original, candidate, a, b, end_o, end_n)
+        else:
+            require(original[a[1]:a[2]] == candidate[b[1]:b[2]], 'metadata_changed')
     require(len(candidate) < len(original), f'not_smaller original={len(original)} candidate={len(candidate)}')
     with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(candidate)) as b:
         require(a.size == b.size, f'size_changed {a.size} -> {b.size}')
@@ -141,7 +195,7 @@ def verify(original, candidate, quality=QUALITY, min_psnr=MIN_PSNR):
 def header_quality(path):
     """Estimated quality from the file header only (no decode), or None."""
     with Image.open(path) as im:
-        return estimate_quality(im) if im.format == 'JPEG' else None
+        return estimate_quality(im) if im.format in ('JPEG', 'MPO') else None
 
 
 def is_jpeg_name(name):
@@ -253,6 +307,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                       stop_reason='complete',
                       unreadable_processes_during_old_optimizer_check=unreadable)
         reasons = Counter()
+        kinds = Counter()
         for _, entry, info, error in candidate_files(roots):
             if error is not None:
                 report['failures'].append(dict(path=entry.path, error=f'{type(error).__name__}: {error}'))
@@ -316,10 +371,15 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                 report[key[1]] += saved
             elif not reason.startswith('already_quality_'):
                 report['refusals'].append(dict(path=str(path), reason=reason))
+                if reason.startswith('has_trailer kind='):
+                    kind = reason.split(' ')[1][5:]
+                    head = reason.split('head=')[1][:16] if 'head=' in reason else '?'
+                    kinds[f'{kind} head={head}'] += 1
             if progress and report['checked'] % 50 == 0:
                 print(f"... {report['checked']} checked, {report['would_reclaim_bytes' if not apply else 'reclaimed_bytes']/1e6:.0f} MB",
                       file=progress, flush=True)
         report['reasons'] = dict(reasons.most_common())
+        report['trailer_kinds'] = dict(kinds.most_common())
         report['total_reclaimed_by_archive_shrink_bytes'] = journal.total_saved
         report['directory_fsync_unsupported'] = list({e['error']: e for e in pb.DIR_FSYNC_ERRORS}.values())
         report['elapsed_seconds'] = round(time.monotonic() - started, 1)
@@ -453,6 +513,8 @@ def summary(r):
     lines = [f"{verb} {n} photos at quality {r['quality']}, freeing {b/1e9:.2f} GB "
              f"({r['checked']} checked of {r['jpeg_seen']} JPEGs; stop: {r['stop_reason']}).",
              f"Reasons: {r['reasons']}."]
+    if r.get('trailer_kinds'):
+        lines.append(f"Data after the image (refused): {r['trailer_kinds']}.")
     if r['already_done'] or r['already_checked']:
         lines.append(f"Skipped as done in an earlier run: {r['already_done']} re-saved, {r['already_checked']} checked.")
     if r['failures']:
