@@ -107,6 +107,34 @@ shrink.run([sys.argv[1]], apply=True, state_dir=sys.argv[2],
         self.assertEqual(report["recovered"][0]["action"], "reset")
         self.assertEqual(report["replaced"], 1)
 
+    def test_interrupted_encode_preserves_unowned_candidate(self):
+        # A preparing journal proves no swap occurred, but does not confer
+        # ownership of a file occupying the deterministic candidate name.
+        code = """
+import os, sys
+import video_shrink as shrink
+def interrupted(*args, **kwargs):
+    os._exit(75)
+shrink.vp.measure = interrupted
+shrink.run([sys.argv[1]], apply=True, state_dir=sys.argv[2],
+           min_bytes=0, min_saving=0, min_free=0)
+"""
+        done = subprocess.run([sys.executable, "-c", code,
+                               str(self.folder), str(self.state)], timeout=30)
+        self.assertEqual(done.returncode, 75)
+        candidate = shrink.candidate_for(self.video)
+        unrelated = b"unrelated user-owned media: do not delete on recovery"
+        candidate.write_bytes(unrelated)
+        with self.assertRaisesRegex(shrink.pb.Refused,
+                                    "unowned_video_candidate_during_recovery"):
+            self.execute(apply=True)
+        self.assertEqual(candidate.read_bytes(), unrelated)
+        self.assertEqual(digest(self.video), self.original_hash)
+        rows = [json.loads(line) for line in
+                (self.state / shrink.JOURNAL).read_text().splitlines()]
+        self.assertEqual(rows[-1]["state"], "preparing")
+        self.assertEqual(len([r for r in rows if r["state"] == "committed"]), 0)
+
     def test_crash_after_rename_reconciles_once(self):
         self.crash_during_swap("after")
         report = self.execute(apply=True)
