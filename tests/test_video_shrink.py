@@ -42,6 +42,9 @@ class VideoShrinkTests(unittest.TestCase):
         self.assertEqual(report["mode"], "dry_run")
         self.assertEqual(report["would_replace"], 1, report)
         self.assertGreater(report["would_reclaim_bytes"], 0)
+        print(f"Generated dry-run: {report['scanned']} videos, "
+              f"{report['would_replace']} would replace, "
+              f"{report['would_reclaim_bytes']} bytes would be freed")
         self.assertEqual(digest(self.video), self.original_hash)
         self.assertEqual(self.video.stat().st_mtime_ns, self.original_mtime)
         self.assertFalse((self.state / shrink.JOURNAL).exists())
@@ -85,6 +88,24 @@ shrink.run([sys.argv[4]], apply=True, state_dir=sys.argv[2],
         journal = self.state / shrink.JOURNAL
         rows = [json.loads(line) for line in journal.read_text().splitlines()]
         self.assertEqual(rows[-1]["state"], "prepared", rows)
+
+    def test_interrupted_encode_resets_without_replacing(self):
+        code = """
+import os, sys
+import video_shrink as shrink
+def interrupted(*args, **kwargs):
+    os._exit(75)
+shrink.vp.measure = interrupted
+shrink.run([sys.argv[1]], apply=True, state_dir=sys.argv[2],
+           min_bytes=0, min_saving=0, min_free=0)
+"""
+        done = subprocess.run([sys.executable, "-c", code,
+                               str(self.folder), str(self.state)], timeout=30)
+        self.assertEqual(done.returncode, 75)
+        self.assertEqual(digest(self.video), self.original_hash)
+        report = self.execute(apply=True)
+        self.assertEqual(report["recovered"][0]["action"], "reset")
+        self.assertEqual(report["replaced"], 1)
 
     def test_crash_after_rename_reconciles_once(self):
         self.crash_during_swap("after")
