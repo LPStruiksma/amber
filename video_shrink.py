@@ -15,6 +15,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import traceback
 
 from tools import photo_batch as pb
@@ -28,6 +29,32 @@ TIMEOUT = 7200
 CANDIDATE_PREFIX = ".amber-video-candidate-"
 
 
+def binding(path):
+    """Stream a video's full SHA256 without loading multi-GB media into RAM.
+
+    Android FUSE may report a late mtime once; retry the complete stat/hash
+    transaction, preserving every observed mismatch in the local report.
+    """
+    for attempt in range(1, pb.BINDING_ATTEMPTS + 1):
+        before = path.lstat()
+        pb.require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and
+                   before.st_ino > 0, "ambiguous_video_file",
+                   path=str(path), stat=pb.fields(before))
+        sha = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(vp.MIB), b""):
+                sha.update(chunk)
+        after = path.lstat()
+        if pb.fields(before) == pb.fields(after):
+            return dict(stat=pb.fields(after), sha256=sha.hexdigest())
+        mismatch = dict(path=str(path), attempt=attempt, before=pb.fields(before),
+                        after=pb.fields(after), error="video_changed_during_hash")
+        pb.BINDING_RETRIES.append(mismatch)
+        if attempt == pb.BINDING_ATTEMPTS:
+            raise pb.Refused("video_changed_during_hash", **mismatch)
+        time.sleep(0.2 * 2 ** (attempt - 1))
+
+
 def candidate_for(path):
     # Fixed name survives a crash; short hash avoids overflowing a long filename.
     digest = hashlib.sha256(os.fsencode(str(path))).hexdigest()[:24]
@@ -37,7 +64,7 @@ def candidate_for(path):
 def current(path):
     if not os.path.lexists(path):
         return None
-    return pb.binding(path)
+    return binding(path)
 
 
 def record_failure(report, path, exc):
@@ -84,7 +111,7 @@ def commit(journal, row, source):
     os.utime(source, ns=(row["atime_ns"], row["old"]["stat"][4]))
     pb.sync_file(source)
     pb.sync_directory(source.parent)
-    final = pb.binding(source)
+    final = binding(source)
     pb.require(pb.relocated(final, row["new"]), "ambiguous_video_swap",
                source=str(source), found=final, expected=row["new"])
     saved = row["old"]["stat"][2] - final["stat"][2]
@@ -155,8 +182,8 @@ def prepare(journal, source, before, details, timeout, min_saving):
     os.utime(candidate, ns=(row["atime_ns"], before["stat"][4]))
     pb.sync_file(candidate)
     pb.sync_directory(candidate.parent)
-    after = pb.binding(candidate)
-    pb.require(pb.binding(source) == before, "source_changed_before_prepared",
+    after = binding(candidate)
+    pb.require(binding(source) == before, "source_changed_before_prepared",
                source=str(source))
     row = journal.write(dict(row, state="prepared", new=after, measured=result))
     return row, result
@@ -164,7 +191,7 @@ def prepare(journal, source, before, details, timeout, min_saving):
 
 def replace(journal, row, timeout, min_saving, min_bytes):
     source, candidate = Path(row["path"]), Path(row["candidate"])
-    old_now, new_now = pb.binding(source), pb.binding(candidate)
+    old_now, new_now = binding(source), binding(candidate)
     pb.require(old_now == row["old"], "source_changed_before_replace", source=str(source),
                current=old_now, expected=row["old"])
     pb.require(new_now == row["new"], "candidate_changed_before_replace",
@@ -178,8 +205,8 @@ def replace(journal, row, timeout, min_saving, min_bytes):
     verdict = vp.verify(source, candidate, details, timeout)
     pb.require(verdict == "ok", "final_video_verification_failed",
                source=str(source), candidate=str(candidate), verdict=verdict)
-    pb.require(pb.binding(source) == row["old"] and
-               pb.binding(candidate) == row["new"], "video_changed_during_final_check",
+    pb.require(binding(source) == row["old"] and
+               binding(candidate) == row["new"], "video_changed_during_final_check",
                source=str(source), candidate=str(candidate))
     os.replace(candidate, source)
     pb.sync_directory(source.parent)
@@ -233,7 +260,7 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                     reasons[why] += 1
                     continue
                 report["eligible"] += 1
-                before = pb.binding(source)
+                before = binding(source)
                 free = shutil.disk_usage(source.parent).free
                 required = min_free + 2 * info.st_size
                 if free < required:
@@ -264,7 +291,7 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                                                      dir=source.parent) as tmp:
                         result = vp.measure(source, Path(tmp), details, info,
                                             timeout, min_saving, None)
-                    pb.require(pb.binding(source) == before, "source_changed_during_preview",
+                    pb.require(binding(source) == before, "source_changed_during_preview",
                                source=str(source))
                     if result["reason"] == "verified":
                         saved = result["saved_bytes"]
