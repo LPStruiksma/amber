@@ -204,7 +204,7 @@ def replace(journal, row, timeout, min_saving, min_bytes):
                "savings_below_floor", source=str(source), saved_bytes=saved,
                old_bytes=old_now["stat"][2], floor=min_saving)
     details, why = vp.eligibility(source, old_now["stat"][2], min_bytes)
-    pb.require(details is not None, "no_longer_eligible", source=str(source), reason=why)
+    pb.require(details is not None, "no_longer_eligible", source=str(source), eligibility_reason=why)
     verdict = vp.verify(source, candidate, details, timeout)
     pb.require(verdict == "ok", "final_video_verification_failed",
                source=str(source), candidate=str(candidate), verdict=verdict)
