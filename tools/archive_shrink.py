@@ -50,11 +50,13 @@ import traceback
 from PIL import Image, JpegImagePlugin
 
 try:
+    from . import job_status
     from . import photo_batch as pb
     from . import photo_batch_trailer as trailer
     from .archive_measure import estimate_quality, psnr, file_hash
     from .photo_opportunity import entries
 except ImportError:
+    import job_status
     import photo_batch as pb
     import photo_batch_trailer as trailer
     from archive_measure import estimate_quality, psnr, file_hash
@@ -289,7 +291,7 @@ def reason_code(text):
 
 
 def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_psnr=MIN_PSNR,
-               min_free_bytes=256*pb.MIB, old_patterns=pb.OLD_OPTIMIZERS, interrupt=None, progress=None):
+               min_free_bytes=256*pb.MIB, old_patterns=pb.OLD_OPTIMIZERS, interrupt=None, progress=None, status=None):
     home = Path(home or Path.home())
     state_dir = Path(state_dir or home/'.local/share/amber')
     roots = [Path(r).absolute() for r in roots]
@@ -300,6 +302,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
     pb.DIR_FSYNC_ERRORS.clear()
     pb.BINDING_RETRIES.clear()
     with pb.run_lock(state_dir):
+        status and status.started()
         journal = pb.Journal(state_dir/JOURNAL, read_only=not apply)
         recovered = pb.recover(journal) if apply else pb.pending_recovery(journal)
         report = dict(command='resave', mode='apply' if apply else 'dry_run', quality=QUALITY,
@@ -378,6 +381,10 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                     kind = reason.split(' ')[1][5:]
                     head = reason.split('head=')[1][:16] if 'head=' in reason else '?'
                     kinds[f'{kind} head={head}'] += 1
+            if status:
+                status.progress(checked=report['checked'], replaced=report['replaced'],
+                                would_replace=report['would_replace'], reclaimed_bytes=report['reclaimed_bytes'],
+                                would_reclaim_bytes=report['would_reclaim_bytes'], files_seen=report['files_seen'])
             if progress and report['checked'] % 50 == 0:
                 print(f"... {report['checked']} checked, {report['would_reclaim_bytes' if not apply else 'reclaimed_bytes']/1e6:.0f} MB",
                       file=progress, flush=True)
@@ -393,10 +400,16 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
 
 # ---------- duplicates --------------------------------------------------------
 
-def duplicate_groups(roots, errors):
-    """[(size, sha256, [paths, kept copy first])] for files with identical bytes."""
+def duplicate_groups(roots, errors, progress=None):
+    """[(size, sha256, [paths, kept copy first])] for files with identical bytes.
+
+    `progress(**counts)` is called for every file listed and every file hashed: a long scan is progress."""
     by_size = defaultdict(list)
+    listed = hashed = 0
     for index, entry, info, error in candidate_files(roots):
+        listed += 1
+        if progress:
+            progress(phase='listing', files_listed=listed)
         if error is not None:
             errors.append(dict(stage='stat', path=entry.path, error=f'{type(error).__name__}: {error}'))
             continue
@@ -412,6 +425,9 @@ def duplicate_groups(roots, errors):
                 by_hash[file_hash(p, size)].append((index, p))
             except OSError as exc:
                 errors.append(dict(stage='hash', path=p, error=f'{type(exc).__name__}: {exc}'))
+            hashed += 1
+            if progress:
+                progress(phase='hashing', files_listed=listed, files_hashed=hashed)
         for digest, same in by_hash.items():
             if len(same) > 1:
                 groups.append((size, digest, [p for _, p in sorted(same)]))
@@ -441,7 +457,7 @@ def recover_deletes(journal):
 
 
 def run_dupes(roots, *, apply=False, state_dir=None, home=None, old_patterns=pb.OLD_OPTIMIZERS,
-              interrupt=None):
+              interrupt=None, status=None):
     home = Path(home or Path.home())
     state_dir = Path(state_dir or home/'.local/share/amber')
     roots = [Path(r).absolute() for r in roots]
@@ -450,10 +466,11 @@ def run_dupes(roots, *, apply=False, state_dir=None, home=None, old_patterns=pb.
     unreadable = pb.check_old_optimizer(home, old_patterns)
     started = time.monotonic()
     with pb.run_lock(state_dir):
+        status and status.started()
         journal = pb.Journal(state_dir/JOURNAL, read_only=not apply)
         recovered = recover_deletes(journal) if apply else None
         errors = []
-        groups = duplicate_groups(roots, errors)
+        groups = duplicate_groups(roots, errors, progress=(lambda **c: status.progress(**c)) if status else None)
         report = dict(command='dupes', mode='apply' if apply else 'dry_run', roots=[str(r) for r in roots],
                       recovered_deletes=recovered, groups=len(groups), deleted=0, would_delete=0,
                       freed_bytes=0, would_free_bytes=0, by_folder={}, refused=[], errors=errors,
@@ -465,7 +482,10 @@ def run_dupes(roots, *, apply=False, state_dir=None, home=None, old_patterns=pb.
                     return str(r)
             return str(Path(p).parent)
 
-        for size, digest, paths in groups:
+        for group_number, (size, digest, paths) in enumerate(groups, 1):
+            if status:
+                status.progress(phase='groups', groups_done=group_number-1, groups=len(groups),
+                                deleted=report['deleted'], would_delete=report['would_delete'])
             keep, extras = paths[0], paths[1:]
             report['kept_and_removed'].append(dict(keep=keep, remove=extras, bytes_each=size))
             for p in extras:
@@ -491,6 +511,9 @@ def run_dupes(roots, *, apply=False, state_dir=None, home=None, old_patterns=pb.
                 journal.write(dict(path=p, state='deleted', keep=keep, sha256=digest, size=size))
                 report['deleted'] += 1
                 report['freed_bytes'] += size
+                if status:
+                    status.progress(deleted=report['deleted'], freed_bytes=report['freed_bytes'],
+                                    groups=report['groups'])
         report['elapsed_seconds'] = round(time.monotonic() - started, 1)
         report['status'] = 'ok' if not (errors or report['refused']) else 'ok_with_failures'
         return report
@@ -548,16 +571,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
     Image.MAX_IMAGE_PIXELS = None  # MAX_PIXELS above refuses huge photos per photo instead
     out = Path(args.out or f'archive-{args.command}.json')
+    mode = 'apply' if args.apply else 'dry_run'
+    status = job_status.JobStatus(args.state_dir, f'archive_shrink_{args.command}', args.command, mode)
     try:
         if args.command == 'resave':
             report = run_resave(args.folder, apply=args.apply, state_dir=args.state_dir, limit=args.limit,
-                                min_psnr=args.min_psnr, interrupt=args.interrupt, progress=sys.stderr)
+                                min_psnr=args.min_psnr, interrupt=args.interrupt, progress=sys.stderr, status=status)
         else:
-            report = run_dupes(args.folder, apply=args.apply, state_dir=args.state_dir, interrupt=args.interrupt)
+            report = run_dupes(args.folder, apply=args.apply, state_dir=args.state_dir, interrupt=args.interrupt,
+                               status=status)
     except pb.Refused as exc:
+        status.refused(str(exc), str(exc), exc.detail)
         print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
         return 2
+    except Exception as exc:
+        status.crashed(exc)
+        raise
     out.write_text(json.dumps(report, indent=1, sort_keys=True))
+    status.finish(report, report_file=str(out))
     print(summary(report))
     return 0
 
