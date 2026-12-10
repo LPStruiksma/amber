@@ -784,7 +784,7 @@ def main(argv=None):
                               error=str(exc), trace=traceback.format_exc(), **process_output(exc)),
                          indent=2, sort_keys=True))
         return 2
-    status.finish(report)
+    status.finish(report, report_file='stdout of this run (the JSON printed above the summary)')
     print(json.dumps(report, indent=2, sort_keys=True))
     mb = (report['reclaimed_bytes'] if args.apply else report['would_reclaim_bytes'])/1e6
     verb = 'Reclaimed' if args.apply else 'Dry run: --apply would reclaim'

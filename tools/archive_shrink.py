@@ -400,10 +400,16 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
 
 # ---------- duplicates --------------------------------------------------------
 
-def duplicate_groups(roots, errors):
-    """[(size, sha256, [paths, kept copy first])] for files with identical bytes."""
+def duplicate_groups(roots, errors, progress=None):
+    """[(size, sha256, [paths, kept copy first])] for files with identical bytes.
+
+    `progress(**counts)` is called for every file listed and every file hashed: a long scan is progress."""
     by_size = defaultdict(list)
+    listed = hashed = 0
     for index, entry, info, error in candidate_files(roots):
+        listed += 1
+        if progress:
+            progress(phase='listing', files_listed=listed)
         if error is not None:
             errors.append(dict(stage='stat', path=entry.path, error=f'{type(error).__name__}: {error}'))
             continue
@@ -419,6 +425,9 @@ def duplicate_groups(roots, errors):
                 by_hash[file_hash(p, size)].append((index, p))
             except OSError as exc:
                 errors.append(dict(stage='hash', path=p, error=f'{type(exc).__name__}: {exc}'))
+            hashed += 1
+            if progress:
+                progress(phase='hashing', files_listed=listed, files_hashed=hashed)
         for digest, same in by_hash.items():
             if len(same) > 1:
                 groups.append((size, digest, [p for _, p in sorted(same)]))
@@ -461,7 +470,7 @@ def run_dupes(roots, *, apply=False, state_dir=None, home=None, old_patterns=pb.
         journal = pb.Journal(state_dir/JOURNAL, read_only=not apply)
         recovered = recover_deletes(journal) if apply else None
         errors = []
-        groups = duplicate_groups(roots, errors)
+        groups = duplicate_groups(roots, errors, progress=(lambda **c: status.progress(**c)) if status else None)
         report = dict(command='dupes', mode='apply' if apply else 'dry_run', roots=[str(r) for r in roots],
                       recovered_deletes=recovered, groups=len(groups), deleted=0, would_delete=0,
                       freed_bytes=0, would_free_bytes=0, by_folder={}, refused=[], errors=errors,
@@ -473,7 +482,10 @@ def run_dupes(roots, *, apply=False, state_dir=None, home=None, old_patterns=pb.
                     return str(r)
             return str(Path(p).parent)
 
-        for size, digest, paths in groups:
+        for group_number, (size, digest, paths) in enumerate(groups, 1):
+            if status:
+                status.progress(phase='groups', groups_done=group_number-1, groups=len(groups),
+                                deleted=report['deleted'], would_delete=report['would_delete'])
             keep, extras = paths[0], paths[1:]
             report['kept_and_removed'].append(dict(keep=keep, remove=extras, bytes_each=size))
             for p in extras:
@@ -576,7 +588,7 @@ def main(argv=None):
         status.crashed(exc)
         raise
     out.write_text(json.dumps(report, indent=1, sort_keys=True))
-    status.finish(report)
+    status.finish(report, report_file=str(out))
     print(summary(report))
     return 0
 

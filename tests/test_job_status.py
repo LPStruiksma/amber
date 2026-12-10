@@ -1,10 +1,13 @@
 """Phone job status: progress, full stop reasons with a named store, alarm routes, installed revision."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from tools import job_status as js
@@ -155,6 +158,43 @@ class JobStatusTest(unittest.TestCase):
             if old:
                 os.environ['AMBER_ALARM_ISSUE'] = old
 
+    def test_finish_keeps_per_file_failures_and_alarms(self):
+        st = self.job()
+        st.started()
+        report = dict(stop_reason='complete', status='ok_with_failures', checked=3,
+                      failures=[dict(path='/private/a.jpg', error='OSError: boom', trace='x'),
+                                dict(path='/private/b.jpg', error='OSError: boom'),
+                                dict(path='/private/c.jpg', reason='io_or_codec_failure', error='y')])
+        st.finish(report, report_file='archive-resave.json')
+        data = self.read()
+        self.assertEqual(data['failures']['total'], 3)
+        self.assertEqual(data['failures']['texts'][0], dict(text='OSError: boom', count=2))
+        self.assertEqual(data['full_record'], 'archive-resave.json')
+        self.assertNotIn('/private', json.dumps(data))
+        verdict = js.evaluate(data, now=T0 + 60)
+        self.assertEqual((verdict['verdict'], verdict['alarm']), ('complete_with_failures', True))
+        self.assertIn('2x OSError: boom', verdict['reasons'][0])
+
+    def test_failed_route_exits_loudly_with_raw_output(self):
+        st = self.job()
+        st.started()
+        data = self.read()
+        data['last_progress_at'] = js.now_iso(time.time() - 7*3600)
+        (self.state/'status'/'archive_shrink_resave.json').write_text(json.dumps(data))
+        failing = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout='', stderr='HTTP 403: Resource not accessible')
+        real = js.subprocess.run
+        js.subprocess.run = failing
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = js.main(['check', '--route', '--issue', 'LPStruiksma/amber#66', '--state-dir', str(self.state)])
+        finally:
+            js.subprocess.run = real
+        self.assertEqual(code, 4)
+        report = json.loads(out.getvalue())
+        self.assertIn('NOT set', report['route_error'])
+        self.assertEqual(report['route_log'][0][0]['stderr'], 'HTTP 403: Resource not accessible')
+
 
 class ToolIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -180,6 +220,23 @@ class ToolIntegrationTest(unittest.TestCase):
         self.assertEqual(data['stop']['code'], 'complete')
         self.assertIn('tools/job_status.py', data['installed_revision'])
         self.assertNotIn(str(self.photos), json.dumps(data))
+
+    def test_long_duplicate_scan_counts_as_progress_in_both_modes(self):
+        for n in range(3):
+            (self.photos/f'dup{n}.jpg').write_bytes(jpeg(2))
+        clock = Clock()
+        for mode in (False, True):
+            state = self.root/f'dstate{mode}'
+            st = js.JobStatus(state, 'archive_shrink_dupes', 'dupes', 'x', clock=clock, throttle=0)
+            beats = []
+            orig = st.progress
+            st.progress = lambda **c: (clock.__setattr__('t', clock.t + 7*3600), beats.append(c), orig(**c))
+            report = s.run_dupes([self.photos], apply=mode, state_dir=state, home=self.root, status=st)
+            phases = {b.get('phase') for b in beats}
+            self.assertTrue({'listing', 'hashing', 'groups'} <= phases, phases)
+            self.assertGreaterEqual(report['deleted' if mode else 'would_delete'], 1)
+            data = json.loads((state/'status'/'archive_shrink_dupes.json').read_text())
+            self.assertFalse(js.evaluate(data, now=clock.t + 3600)['verdict'] == 'stalled')
 
     def test_refused_run_writes_stop_with_store(self):
         p = subprocess.run([sys.executable, s.__file__, 'resave', str(self.root/'missing'), '--state-dir', str(self.state)],

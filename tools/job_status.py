@@ -105,6 +105,17 @@ def scrub(detail):
     return kept, left_out
 
 
+def failure_summary(report):
+    """Per-file failures of a finished run: total, and each distinct non-sensitive error text with its
+    count. Paths are left out; the full per-file record is the job's own report (`full_record`)."""
+    items = [*report.get('failures', []), *report.get('errors', []), *report.get('refused', [])]
+    texts = {}
+    for item in items:
+        text = item.get('reason') or item.get('error') or 'no error text recorded'
+        texts[text] = texts.get(text, 0) + 1
+    return dict(total=len(items), texts=[dict(text=t, count=n) for t, n in sorted(texts.items(), key=lambda kv: -kv[1])])
+
+
 def _atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
@@ -168,20 +179,26 @@ class JobStatus:
     def crashed(self, exc):
         self._stop('refused', type(exc).__name__, str(exc), dict(trace=traceback.format_exc()), streak=True)
 
-    def finish(self, report):
+    def finish(self, report, report_file=None):
         reason = report.get('stop_reason', 'complete')
         counts = {k: v for k, v in report.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
         self.data['last_progress'] = counts or self.data['last_progress']
+        failures = failure_summary(report)
         if reason in ('complete', 'limit'):
             self.data['last_progress_at'] = now_iso(self.clock())
             self.data['state'] = 'complete'
             self.data['stop'] = dict(code=reason, text='finished as asked' if reason == 'complete' else
                                      'stopped at the --limit given on the command line',
                                      store='none', reset='none needed')
+            self.data['failures'] = failures
+            self.data['full_record'] = report_file
             self.data['attempts_refused_in_a_row'] = 0
             self._write(force=True)
         else:
             self._stop('stopped', reason, f'run stopped early: {reason}', report.get(reason) or {}, streak=False)
+            self.data['failures'] = failures
+            self.data['full_record'] = report_file
+            self._write(force=True)
 
     def _stop(self, state, code, text, detail, *, streak):
         detail = dict(detail or {})
@@ -226,6 +243,12 @@ def evaluate(data, *, now, main=None, window=WINDOW_SECONDS, refusal_limit=REFUS
         reasons.append(f"{stop.get('code')}: {stop.get('text')} (held by: {stop.get('store')}; reset: {stop.get('reset')})")
     else:
         verdict = state
+    failures = data.get('failures') or {}
+    if state == 'complete' and failures.get('total'):
+        verdict, alarm = 'complete_with_failures', True
+        reasons.append(f"{failures['total']} per-file failures; most common: "
+                       + '; '.join(f"{t['count']}x {t['text']}" for t in failures['texts'][:5])
+                       + f" (full record: {data.get('full_record')})")
     out = dict(job=data['job'], verdict=verdict, alarm=alarm, reasons=reasons,
                last_progress_at=data['last_progress_at'], last_progress=data.get('last_progress'),
                stop=stop or None, route=None, owner=None)
@@ -272,7 +295,8 @@ def fetch_main(files):
     return main
 
 
-def set_route(result, issue, run=subprocess.run):
+def set_route(result, issue, run=None):
+    run = run or subprocess.run
     """Put the alarm on a work item: labels + a comment that alerts Lukas. Returns what happened, raw."""
     repo, _, number = issue.partition('#')
     lines = [f"Alarm (R-LIVE-01): AMBER phone job `{result['job']}` reads **{result['verdict']}** "
@@ -341,6 +365,10 @@ def main(argv=None):
             code = 3
         else:
             report['route_log'] = [set_route(r, args.issue) for r in alarmed]
+            failed = [step for log in report['route_log'] for step in log if step.get('returncode') != 0]
+            if failed:
+                report['route_error'] = 'route_failed: the alarm was NOT set; raw gh output is in route_log'
+                code = 4
     print(json.dumps(report, indent=1, sort_keys=True))
     return code
 
