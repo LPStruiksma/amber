@@ -121,12 +121,15 @@ def commit(journal, row, source):
     return saved
 
 
-def reconcile(journal, report):
-    """Resume an incomplete transaction, never guessing an unknown media identity."""
+def reconcile(journal, report, roots):
+    """Resume only owner-selected paths; never touch another folder's pending work."""
     for name, row in list(journal.rows.items()):
         if row["state"] not in ("preparing", "prepared"):
             continue
         source, candidate = Path(name), Path(row["candidate"])
+        if not any(source == root or root in source.parents for root in roots):
+            report["pending_recovery_elsewhere"].append(name)
+            continue
         before = current(source)
         if row["state"] == "preparing":
             # 'preparing' is durable before candidate creation; no rename can occur.
@@ -235,14 +238,15 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
     report = dict(mode="apply" if apply else "dry_run", roots=list(map(str, roots)),
                   scanned=0, eligible=0, attempted=0, replaced=0, would_replace=0,
                   reclaimed_bytes=0, would_reclaim_bytes=0, already_done=0,
-                  reasons={}, failures=[], recovered=[], videos=[], stop_reason="complete")
+                  reasons={}, failures=[], recovered=[], pending_recovery_elsewhere=[],
+                  videos=[], stop_reason="complete")
     reasons, walk_errors = Counter(), []
     with pb.run_lock(state_dir):
         unreadable = pb.check_old_optimizer(Path.home())
         report["unreadable_processes_during_optimizer_check"] = unreadable
         journal = pb.Journal(state_dir / JOURNAL, read_only=not apply)
         if apply:
-            reconcile(journal, report)
+            reconcile(journal, report, roots)
         else:
             report["pending_recovery"] = [p for p, r in journal.rows.items()
                                           if r["state"] in ("preparing", "prepared")]
