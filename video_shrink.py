@@ -162,7 +162,7 @@ def prepare(journal, source, before, details, timeout, min_saving):
     return row, result
 
 
-def replace(journal, row, timeout, min_saving):
+def replace(journal, row, timeout, min_saving, min_bytes):
     source, candidate = Path(row["path"]), Path(row["candidate"])
     old_now, new_now = pb.binding(source), pb.binding(candidate)
     pb.require(old_now == row["old"], "source_changed_before_replace", source=str(source),
@@ -173,7 +173,7 @@ def replace(journal, row, timeout, min_saving):
     pb.require(saved > 0 and saved >= min_saving * old_now["stat"][2],
                "savings_below_floor", source=str(source), saved_bytes=saved,
                old_bytes=old_now["stat"][2], floor=min_saving)
-    details, why = vp.eligibility(source, old_now["stat"][2], MIN_BYTES)
+    details, why = vp.eligibility(source, old_now["stat"][2], min_bytes)
     pb.require(details is not None, "no_longer_eligible", source=str(source), reason=why)
     verdict = vp.verify(source, candidate, details, timeout)
     pb.require(verdict == "ok", "final_video_verification_failed",
@@ -250,7 +250,7 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                         prepared, result = prepare(journal, source, before, details,
                                                    timeout, min_saving)
                     if prepared is not None:
-                        saved = replace(journal, prepared, timeout, min_saving)
+                        saved = replace(journal, prepared, timeout, min_saving, min_bytes)
                         report["replaced"] += 1
                         report["reclaimed_bytes"] += saved
                         outcome = "replaced"
