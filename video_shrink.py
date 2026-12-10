@@ -103,16 +103,17 @@ def reconcile(journal, report):
         before = current(source)
         if row["state"] == "preparing":
             # 'preparing' is durable before candidate creation; no rename can occur.
+            # Do not discard any candidate if the old original cannot be proven.
+            pb.require(before == row["old"], "source_changed_during_interrupted_encode",
+                       path=name, current=before, expected=row["old"],
+                       candidate=str(candidate))
             if os.path.lexists(candidate):
                 pb.require(candidate.is_file() and not candidate.is_symlink(),
                            "unknown_video_candidate", path=str(candidate))
                 candidate.unlink()
                 pb.sync_directory(candidate.parent)
-            state = "reset" if before == row["old"] else "abandoned"
-            journal.write(dict(row, state=state,
-                               reason="interrupted_encode" if state == "reset"
-                               else "source_changed_during_interruption", current=before))
-            report["recovered"].append(dict(path=name, action=state))
+            journal.write(dict(row, state="reset", reason="interrupted_encode"))
+            report["recovered"].append(dict(path=name, action="reset"))
             continue
         # A durable 'prepared' row is the only permission to perform a rename.
         cand_now = current(candidate)
@@ -126,12 +127,11 @@ def reconcile(journal, report):
             journal.write(dict(row, state="reset", reason="candidate_missing_before_rename"))
             report["recovered"].append(dict(path=name, action="reset_missing_candidate"))
         elif cand_now == row["new"]:
-            # An external edit wins. Leave the unexpected source untouched.
-            candidate.unlink()
-            pb.sync_directory(candidate.parent)
-            journal.write(dict(row, state="abandoned", reason="source_changed_during_interruption",
-                               current=before))
-            report["recovered"].append(dict(path=name, action="abandoned_source_changed"))
+            # A different/missing original is ambiguous: do not discard the only
+            # verified candidate or modify the original. Require manual inspection.
+            raise pb.Refused("source_changed_during_interruption", path=name,
+                             current=before, expected_old=row["old"],
+                             candidate=cand_now)
         else:
             raise pb.Refused("ambiguous_video_recovery", path=name, source=before,
                              candidate=cand_now, expected_old=row["old"],
@@ -191,6 +191,8 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
     roots = [Path(p).absolute() for p in roots]
     pb.require(bool(roots), "missing_folders")
     for root in roots:
+        pb.require("android" not in [part.casefold() for part in root.parts],
+                   "android_app_folder_excluded", path=str(root))
         pb.require(root.is_dir() and not root.is_symlink() and root != Path("/"),
                    "invalid_folder", path=str(root), is_directory=root.is_dir())
     pb.require(0 <= min_saving < 1 and min_bytes >= 0 and min_free >= 0 and timeout > 0,
