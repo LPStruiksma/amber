@@ -214,7 +214,8 @@ def replace(journal, row, timeout, min_saving, min_bytes):
 
 
 def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
-        min_saving=MIN_SAVING, min_free=MIN_FREE, timeout=TIMEOUT, progress=None):
+        min_saving=MIN_SAVING, min_free=MIN_FREE, timeout=TIMEOUT,
+        limit=0, progress=None):
     roots = [Path(p).absolute() for p in roots]
     pb.require(bool(roots), "missing_folders")
     for root in roots:
@@ -222,9 +223,10 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                    "android_app_folder_excluded", path=str(root))
         pb.require(root.is_dir() and not root.is_symlink() and root != Path("/"),
                    "invalid_folder", path=str(root), is_directory=root.is_dir())
-    pb.require(0 <= min_saving < 1 and min_bytes >= 0 and min_free >= 0 and timeout > 0,
+    pb.require(0 <= min_saving < 1 and min_bytes >= 0 and min_free >= 0 and
+               timeout > 0 and type(limit) is int and limit >= 0,
                "invalid_settings", min_saving=min_saving, min_bytes=min_bytes,
-               min_free=min_free, timeout=timeout)
+               min_free=min_free, timeout=timeout, limit=limit)
     for tool in ("ffmpeg", "ffprobe"):
         pb.require(shutil.which(tool), "missing_dependency", tool=tool, fix="pkg install ffmpeg")
     state_dir = Path(state_dir or Path.home() / ".local/share/amber")
@@ -245,6 +247,9 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
             report["pending_recovery"] = [p for p, r in journal.rows.items()
                                           if r["state"] in ("preparing", "prepared")]
         for source in scan_paths(roots, walk_errors):
+            if limit and report["attempted"] >= limit:
+                report["stop_reason"] = "limit"
+                break
             report["scanned"] += 1
             row = journal.rows.get(str(source))
             try:
@@ -329,10 +334,13 @@ def main(argv=None):
     parser.add_argument("folder", nargs="+", help="owner-selected video folders (recursive)")
     parser.add_argument("--apply", action="store_true", help="replace verified smaller videos")
     parser.add_argument("--state-dir", help="journal and shared AMBER lock location")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="max eligible videos to encode (0 = all; useful for a phone canary)")
     parser.add_argument("--out", default="video-shrink.json", help="full local JSON report")
     args = parser.parse_args(argv)
     try:
-        report = run(args.folder, apply=args.apply, state_dir=args.state_dir, progress=sys.stderr)
+        report = run(args.folder, apply=args.apply, state_dir=args.state_dir,
+                     limit=args.limit, progress=sys.stderr)
     except KeyboardInterrupt:
         print("Interrupted: source remains or journal recovers a completed rename on restart.",
               file=sys.stderr)
