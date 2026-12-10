@@ -137,11 +137,14 @@ def reconcile(journal, report, roots):
             pb.require(before == row["old"], "source_changed_during_interrupted_encode",
                        path=name, current=before, expected=row["old"],
                        candidate=str(candidate))
-            if os.path.lexists(candidate):
-                pb.require(candidate.is_file() and not candidate.is_symlink(),
-                           "unknown_video_candidate", path=str(candidate))
-                candidate.unlink()
-                pb.sync_directory(candidate.parent)
+            # A 'preparing' row binds only the original. It does not prove
+            # ownership of anything subsequently found at the candidate path:
+            # even a regular file could have been created by someone else.
+            # Preserve it and refuse recovery rather than deleting user data.
+            pb.require(not os.path.lexists(candidate),
+                       "unowned_video_candidate_during_recovery",
+                       path=name, candidate=str(candidate),
+                       expected_source=row["old"], current_source=before)
             journal.write(dict(row, state="reset", reason="interrupted_encode"))
             report["recovered"].append(dict(path=name, action="reset"))
             continue
