@@ -35,10 +35,12 @@ import traceback
 from PIL import Image
 
 try:
+    from . import job_status
     from . import baseline_jpeg_preview as adapter
     from . import photo_batch_trailer as trailer
     from .photo_opportunity import entries
 except ImportError:
+    import job_status
     import baseline_jpeg_preview as adapter
     import photo_batch_trailer as trailer
     from photo_opportunity import entries
@@ -454,7 +456,7 @@ def commit(journal, row, source):
 # ---------- main loop -------------------------------------------------------
 
 def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, ai_folders=(),
-        limit=0, min_free_bytes=256*MIB, old_patterns=OLD_OPTIMIZERS, interrupt=None):
+        limit=0, min_free_bytes=256*MIB, old_patterns=OLD_OPTIMIZERS, interrupt=None, status=None):
     home = Path(home or Path.home())
     state_dir = Path(state_dir or home/'.local/share/amber')
     folder = Path(folder).absolute()
@@ -472,6 +474,7 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
     TRAILER_FALLBACKS.clear()
     TRAILER_DETAILS.clear()
     with run_lock(state_dir), cached_helpers():
+        status and status.started()
         journal = Journal(state_dir/'photo_journal.jsonl', read_only=not apply)
         # Recovery writes (removes candidates, finishes renames): only with --apply.
         recovered = recover(journal) if apply else pending_recovery(journal)
@@ -554,6 +557,10 @@ def run(archive, folder, *, apply=False, state_dir=None, home=None, min_mb=0.0, 
                 key = ('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes')
                 report[key[0]] += 1
                 report[key[1]] += amount
+            if status:
+                status.progress(jpeg_checked=report['jpeg_checked'], replaced=report['replaced'],
+                                would_replace=report['would_replace'], reclaimed_bytes=report['reclaimed_bytes'],
+                                would_reclaim_bytes=report['would_reclaim_bytes'], files_seen=report['files_seen'])
         report['total_reclaimed_by_amber_bytes'] = journal.total_saved
         # Every occurrence, distinct by error text, with its count.
         seen = {}
@@ -760,20 +767,24 @@ def main(argv=None):
     parser.add_argument('--interrupt', choices=('after_preparing', 'before_rename', 'after_rename'),
                         help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    status = job_status.JobStatus(args.state_dir, 'photo_batch', 'photo_batch', 'apply' if args.apply else 'dry_run')
     try:
         report = run(args.baseline, args.folder, apply=args.apply, state_dir=args.state_dir,
                      min_mb=args.min_mb, ai_folders=args.ai_folder, limit=args.limit,
-                     min_free_bytes=args.min_free_bytes, interrupt=args.interrupt)
+                     min_free_bytes=args.min_free_bytes, interrupt=args.interrupt, status=status)
     except Refused as exc:
+        status.refused(str(exc), str(exc), exc.detail)
         print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
         return 2
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        status.crashed(exc)
         traceback.print_exc(file=sys.stderr)
         print(json.dumps(dict(status='refused', reason=str(exc) if isinstance(exc, codec.PreviewError)
                               else f'{type(exc).__name__}: {exc}', error_type=type(exc).__name__,
                               error=str(exc), trace=traceback.format_exc(), **process_output(exc)),
                          indent=2, sort_keys=True))
         return 2
+    status.finish(report)
     print(json.dumps(report, indent=2, sort_keys=True))
     mb = (report['reclaimed_bytes'] if args.apply else report['would_reclaim_bytes'])/1e6
     verb = 'Reclaimed' if args.apply else 'Dry run: --apply would reclaim'
