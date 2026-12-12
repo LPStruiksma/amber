@@ -130,6 +130,20 @@ class StorageMapTests(unittest.TestCase):
                          len(jpeg(1)))
         self.assertEqual(report["opportunities"]["android_media_bytes"], 500)
 
+    def test_hardlinked_duplicate_is_counted_as_a_refusal(self):
+        data = jpeg(17)
+        keep = self.root / "DCIM" / "copy-a.jpg"
+        linked = self.root / "DCIM" / "copy-b.jpg"
+        keep.write_bytes(data)
+        linked.write_bytes(data)
+        os.link(linked, self.base / "outside-hardlink.jpg")
+        with mock.patch.object(sm.video_preview, "ffprobe",
+                               side_effect=lambda _path: video_probe("h264")):
+            report = sm.scan([self.root], state_dir=self.base / "empty-state")
+        self.assertEqual(report["duplicate_refusal_reasons"]["ambiguous_file"], 1)
+        self.assertEqual(report["duplicate_candidate_files"], 1)
+        self.assertGreater(report["duplicate_candidate_bytes"], 0)
+
     def test_video_codec_split_and_default_hevc_estimate_zero(self):
         (self.root / "DCIM" / "clip-hevc.mp4").write_bytes(b"V" * 200)
         (self.root / "DCIM" / "clip-other.mkv").write_bytes(b"V" * 300)
