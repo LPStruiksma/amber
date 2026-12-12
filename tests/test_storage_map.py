@@ -104,8 +104,11 @@ class StorageMapTests(unittest.TestCase):
         self.assertEqual(report["folders"]["Pictures"]["kinds"]["png"]["files"], 1)
         self.assertEqual(report["folders"]["Downloads"]["kinds"]["documents_archives"]["bytes"], 1234)
         self.assertEqual(report["folders"]["Android/media/com.whatsapp"]["kinds"]["video_h264"]["files"], 1)
+        self.assertEqual(report["folders"]["Android/media"]["bytes"], 500)
         self.assertEqual(report["folders"]["Android/data/com.example.app"]["bytes"], 99)
+        self.assertEqual(report["folders"]["Android/data"]["bytes"], 99)
         self.assertEqual(report["folders"]["Android/obb/com.example.game"]["bytes"], 222)
+        self.assertEqual(report["folders"]["Android/obb"]["bytes"], 222)
         self.assertEqual(report["photo_refusal_reasons"]["already_quality_60"], 1)
         self.assertEqual(report["already_freed"]["archive_resave_bytes"], 207)
         self.assertEqual(report["already_freed"]["archive_dupes_bytes"], 500)
@@ -162,6 +165,8 @@ class StorageMapTests(unittest.TestCase):
         self.assertIn("13", matching[0]["error"])
         self.assertTrue(report["folders"]["Android/data/com.example.app"]["unreadable"]
                         .startswith("unreadable:PermissionError:"))
+        self.assertEqual(report["folders"]["Android/data"]["unreadable_subfolders"],
+                         ["Android/data/com.example.app"])
 
     def test_main_writes_only_report_and_job_status_not_media(self):
         before = self.snapshot()
