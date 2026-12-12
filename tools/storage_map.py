@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import tempfile
 import time
 import traceback
 
@@ -145,9 +146,9 @@ def _photo_opportunity(path, size, report):
         if quality <= archive_shrink.QUALITY:
             report["photo_refusal_reasons"][f"already_quality_{quality}"] += 1
             return
-        raw = path.read_bytes()
-        archive_shrink.check_source(raw, archive_shrink.QUALITY)
         from PIL import Image
+        # Reject huge/unsupported JPEGs from their headers before reading the
+        # whole file into memory for the trailer/metadata checks.
         with Image.open(path) as image:
             if image.width * image.height > archive_shrink.MAX_PIXELS:
                 report["photo_refusal_reasons"]["too_large"] += 1
@@ -155,6 +156,8 @@ def _photo_opportunity(path, size, report):
             if image.mode not in ("RGB", "L"):
                 report["photo_refusal_reasons"][f"unsupported_mode:{image.mode}"] += 1
                 return
+        raw = path.read_bytes()
+        archive_shrink.check_source(raw, archive_shrink.QUALITY)
         report["photo_eligible_files"] += 1
         report["photo_eligible_bytes"] += size
     except Exception as exc:
@@ -414,16 +417,30 @@ def _build_opportunities(report, history):
     }
 
 
+def _validate_outputs(roots, state_dir, output):
+    """Keep report and job-status writes outside every scanned media tree."""
+    resolved_roots = [Path(root).expanduser().resolve() for root in roots]
+    for root in resolved_roots:
+        if root == Path("/"):
+            raise ValueError("refusing to scan the filesystem root")
+    for label, target in (("state directory", state_dir), ("report", output)):
+        resolved = Path(target).expanduser().resolve()
+        if any(resolved == root or root in resolved.parents for root in resolved_roots):
+            raise ValueError(f"{label} must be outside all scanned folders")
+
+
 def scan(roots, *, state_dir=None, progress=None):
     roots = [Path(root).expanduser().absolute() for root in roots]
     report = _empty_report(roots)
     seen = set()
+    duplicate_roots = []
     for root_index, root in enumerate(roots):
         label_prefix = "" if root_index == 0 else f"named/{root.name}"
-        if not root.is_dir() or root.is_symlink():
-            exc = NotADirectoryError(f"not a readable directory: {root}")
+        if root == Path("/") or not root.is_dir() or root.is_symlink():
+            exc = NotADirectoryError(f"not a readable/allowed directory: {root}")
             _unreadable(report, label_prefix or "(root)", root, exc)
             continue
+        duplicate_roots.append(root)
         try:
             with os.scandir(root) as iterator:
                 entries = sorted(iterator, key=lambda item: item.name.casefold())
@@ -454,7 +471,7 @@ def scan(roots, *, state_dir=None, progress=None):
     duplicate_errors = []
     try:
         groups = archive_shrink.duplicate_groups(
-            roots, duplicate_errors,
+            duplicate_roots, duplicate_errors,
             progress=(lambda **counts: progress(**counts)) if progress else None)
         report["duplicate_groups"] = len(groups)
         report["duplicate_candidate_files"] = sum(len(paths) - 1 for _, _, paths in groups)
@@ -498,14 +515,13 @@ def scan(roots, *, state_dir=None, progress=None):
 def print_summary(report):
     print("AMBER storage map — read-only")
     print(f"Scanned {report['totals']['files']} files ({_human_bytes(report['totals']['bytes'])}).")
-    print("Folder | " + " | ".join(KINDS))
+    print("Folder | Files | Total | By kind")
     for folder, data in sorted(report["folders"].items(), key=lambda item: -item[1]["bytes"]):
-        cells = []
-        for kind in KINDS:
-            value = data["kinds"][kind]
-            cells.append(f"{value['files']}/{_human_bytes(value['bytes'])}")
+        kinds = [f"{kind}:{value['files']}/{_human_bytes(value['bytes'])}"
+                 for kind, value in data["kinds"].items() if value["files"]]
         suffix = f" | {data['unreadable']}" if data.get("unreadable") else ""
-        print(f"{folder} | " + " | ".join(cells) + suffix)
+        print(f"{folder} | {data['files']} | {_human_bytes(data['bytes'])} | "
+              + (", ".join(kinds) or "—") + suffix)
     freed = report["already_freed"]
     print(f"Already freed: Q92 re-save {freed['archive_resave_files']} files / {_human_bytes(freed['archive_resave_bytes'])}; "
           f"duplicates {freed['archive_dupe_files']} files / {_human_bytes(freed['archive_dupes_bytes'])}; "
@@ -522,10 +538,12 @@ def write_report(path, report):
     """Publish only a complete JSON document; an interrupted write leaves no temp file."""
     path = Path(path).expanduser().absolute()
     payload = json.dumps(report, indent=2, sort_keys=True)
-    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                          dir=path.parent)
+    temporary = Path(temporary_name)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with temporary.open("x", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(payload)
             stream.write("\n")
             stream.flush()
@@ -546,6 +564,11 @@ def main(argv=None):
     parser.add_argument("--out", default="storage-map.json", help="local full JSON report")
     args = parser.parse_args(argv)
     roots = [args.root, *args.folders]
+    try:
+        _validate_outputs(roots, args.state_dir, args.out)
+    except ValueError as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return 2
     status = job_status.JobStatus(args.state_dir, "storage_map",
                                   "python tools/storage_map.py", "read_only")
     try:
