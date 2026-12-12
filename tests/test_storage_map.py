@@ -195,6 +195,15 @@ class StorageMapTests(unittest.TestCase):
         self.assertTrue((self.state / "status" / "storage_map.json").is_file())
         self.assertEqual(json.loads(target.read_text())["status"], "ok")
 
+    def test_ctrl_c_leaves_no_partial_report(self):
+        target = self.base / "reports" / "interrupted.json"
+        with mock.patch.object(sm, "scan", side_effect=KeyboardInterrupt):
+            code = sm.main(["--root", str(self.root), "--state-dir", str(self.state),
+                            "--out", str(target)])
+        self.assertEqual(code, 130)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(target.parent.glob("*.tmp")) if target.parent.exists() else [])
+
     def test_report_path_must_be_outside_scanned_media(self):
         with self.assertRaisesRegex(ValueError, "report must be outside"):
             sm._validate_outputs([self.root], self.state, self.root / "storage-map.json")
