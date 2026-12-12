@@ -413,7 +413,8 @@ def _build_opportunities(report, history):
     levers = []
     if report["photo_eligible_bytes"]:
         levers.append({"name": "Q92 photo re-save", "bytes": photo_estimate,
-                       "detail": f"{report['photo_eligible_files']} eligible JPEGs; measured ratio {q92_ratio:.1%} ({q92_source})"})
+                       "detail": f"{report['photo_eligible_files']} source-eligible JPEGs (output size/PSNR still checked at encode); "
+                                 f"measured ratio {q92_ratio:.1%} ({q92_source})"})
     if report["duplicate_candidate_bytes"]:
         levers.append({"name": "Exact duplicate media", "bytes": report["duplicate_candidate_bytes"],
                        "detail": f"{report['duplicate_candidate_files']} extra identical media files across "
@@ -515,9 +516,29 @@ def scan(roots, *, state_dir=None, progress=None):
             duplicate_roots, duplicate_errors,
             progress=(lambda **counts: progress(**counts)) if progress else None)
         report["duplicate_groups"] = len(groups)
-        report["duplicate_candidate_files"] = sum(len(paths) - 1 for _, _, paths in groups)
-        report["duplicate_candidate_bytes"] = sum(size * (len(paths) - 1)
-                                                   for size, _, paths in groups)
+        for size, digest, paths in groups:
+            extras = paths[1:]
+            try:
+                keep_info = Path(paths[0]).lstat()
+            except OSError as exc:
+                report["duplicate_refusal_reasons"][f"kept_copy:{type(exc).__name__}: {exc}"] += len(extras)
+                continue
+            if not stat.S_ISREG(keep_info.st_mode) or keep_info.st_nlink != 1:
+                report["duplicate_refusal_reasons"]["ambiguous_file"] += len(extras)
+                continue
+            for extra in extras:
+                try:
+                    info = Path(extra).lstat()
+                except OSError as exc:
+                    report["duplicate_refusal_reasons"][f"duplicate:{type(exc).__name__}: {exc}"] += 1
+                    continue
+                # archive_shrink.full_hash() refuses anything other than a
+                # single-link regular file immediately before deletion.
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    report["duplicate_refusal_reasons"]["ambiguous_file"] += 1
+                    continue
+                report["duplicate_candidate_files"] += 1
+                report["duplicate_candidate_bytes"] += size
     except Exception as exc:
         _diagnostic(report, "duplicate_scan", ", ".join(map(str, roots)), exc)
         report["duplicate_refusal_reasons"][f"{type(exc).__name__}: {exc}"] += 1
