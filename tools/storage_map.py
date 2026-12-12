@@ -261,6 +261,8 @@ def _empty_report(roots):
         "photo_refusal_reasons": Counter(),
         "video_eligible_files": 0, "video_eligible_bytes": 0,
         "video_refusal_reasons": Counter(),
+        "duplicate_candidate_files": 0, "duplicate_candidate_bytes": 0,
+        "duplicate_groups": 0, "duplicate_refusal_reasons": Counter(),
         "stat_error_count": 0, "repeated_file_references": 0,
         "unreadable_folders": [], "diagnostics": [],
         "_started": time.monotonic(),
@@ -375,6 +377,10 @@ def _build_opportunities(report, history):
     if report["photo_eligible_bytes"]:
         levers.append({"name": "Q92 photo re-save", "bytes": photo_estimate,
                        "detail": f"{report['photo_eligible_files']} eligible JPEGs; measured ratio {q92_ratio:.1%} ({q92_source})"})
+    if report["duplicate_candidate_bytes"]:
+        levers.append({"name": "Exact duplicate media", "bytes": report["duplicate_candidate_bytes"],
+                       "detail": f"{report['duplicate_candidate_files']} extra identical media files across "
+                                 f"{report['duplicate_groups']} groups; exact byte matches"})
     if report["video_eligible_bytes"]:
         levers.append({"name": "H.264 to HEVC", "bytes": video_estimate,
                        "detail": f"{report['video_eligible_files']} eligible videos; ratio {hevc_ratio:.1%} ({hevc_source})"})
@@ -396,6 +402,12 @@ def _build_opportunities(report, history):
                          "estimated_saved_bytes": video_estimate, "ratio": hevc_ratio,
                          "ratio_source": hevc_source,
                          "refusal_reason_counts": dict(report["video_refusal_reasons"].most_common())},
+        "exact_duplicates": {
+            "groups": report["duplicate_groups"],
+            "extra_files": report["duplicate_candidate_files"],
+            "estimated_saved_bytes": report["duplicate_candidate_bytes"],
+            "refusal_reason_counts": dict(report["duplicate_refusal_reasons"].most_common())
+        },
         "already_hevc_bytes": hevc_bytes,
         "android_media_bytes": media_bytes,
         "biggest_levers": levers[:3]
@@ -437,6 +449,29 @@ def scan(roots, *, state_dir=None, progress=None):
             progress(roots_done=root_index + 1, roots_total=len(roots),
                      files=report["totals"]["files"], bytes=report["totals"]["bytes"])
 
+    # Reuse the existing duplicate-media detector. It hashes only equal-size
+    # candidates and reports hypothetical savings; it never unlinks anything.
+    duplicate_errors = []
+    try:
+        groups = archive_shrink.duplicate_groups(
+            roots, duplicate_errors,
+            progress=(lambda **counts: progress(**counts)) if progress else None)
+        report["duplicate_groups"] = len(groups)
+        report["duplicate_candidate_files"] = sum(len(paths) - 1 for _, _, paths in groups)
+        report["duplicate_candidate_bytes"] = sum(size * (len(paths) - 1)
+                                                   for size, _, paths in groups)
+    except Exception as exc:
+        _diagnostic(report, "duplicate_scan", ", ".join(map(str, roots)), exc)
+        report["duplicate_refusal_reasons"][f"{type(exc).__name__}: {exc}"] += 1
+    for item in duplicate_errors:
+        reason = f"{item.get('stage', 'scan')}: {item.get('error', 'unknown error')}"
+        report["duplicate_refusal_reasons"][reason] += 1
+        report["diagnostics"].append({
+            "stage": f"duplicate_{item.get('stage', 'scan')}",
+            "path": item.get("path"),
+            "error": item.get("error", "unknown error")
+        })
+
     history = read_history(state_dir or STATE_DIR, report)
     report["already_freed"] = {
         "archive_resave_bytes": history["archive_resave_bytes"],
@@ -453,6 +488,7 @@ def scan(roots, *, state_dir=None, progress=None):
     report["opportunities"] = _build_opportunities(report, history)
     report["photo_refusal_reasons"] = dict(report["photo_refusal_reasons"].most_common())
     report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
+    report["duplicate_refusal_reasons"] = dict(report["duplicate_refusal_reasons"].most_common())
     report["status"] = "partial" if report["unreadable_folders"] or report["diagnostics"] else "ok"
     report["stop_reason"] = "complete" if report["status"] == "ok" else "incomplete_scan"
     report["elapsed_seconds"] = round(time.monotonic() - report.pop("_started", time.monotonic()), 1)
