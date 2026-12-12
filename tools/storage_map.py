@@ -236,6 +236,7 @@ def _scan_android(android, report, seen):
             _scan_directory(Path(entry.path), "Android", report, seen)
             continue
         section_path = Path(entry.path)
+        report["folders"].setdefault(f"Android/{section}", _new_bucket())
         try:
             with os.scandir(section_path) as children:
                 child_entries = sorted(children, key=lambda item: item.name.casefold())
@@ -274,6 +275,36 @@ def _empty_report(roots):
         "unreadable_folders": [], "diagnostics": [],
         "_started": time.monotonic(),
     }
+
+
+def _aggregate_android_sections(report):
+    """Add Android/media|data|obb roll-ups while retaining package-level rows."""
+    for section in ("media", "data", "obb"):
+        key = f"Android/{section}"
+        direct = report["folders"].get(key)
+        children = [(name, row) for name, row in report["folders"].items()
+                    if name.startswith(key + "/")]
+        if direct is None and not children:
+            continue
+        aggregate = _new_bucket()
+        source_rows = ([(key, direct)] if direct is not None else []) + children
+        unreadable_children = []
+        for name, source in source_rows:
+            aggregate["files"] += source["files"]
+            aggregate["bytes"] += source["bytes"]
+            for kind in KINDS:
+                aggregate["kinds"][kind]["files"] += source["kinds"][kind]["files"]
+                aggregate["kinds"][kind]["bytes"] += source["kinds"][kind]["bytes"]
+            if source.get("unreadable"):
+                if name == key:
+                    aggregate["unreadable"] = source["unreadable"]
+                else:
+                    unreadable_children.append(name)
+        if children:
+            aggregate["includes_subfolders"] = [name for name, _ in children]
+        if unreadable_children:
+            aggregate["unreadable_subfolders"] = unreadable_children
+        report["folders"][key] = aggregate
 
 
 def _journal_rows(path, report):
@@ -376,8 +407,7 @@ def _build_opportunities(report, history):
 
     photo_estimate = int(report["photo_eligible_bytes"] * q92_ratio)
     video_estimate = int(report["video_eligible_bytes"] * hevc_ratio)
-    media_bytes = sum(folder["bytes"] for name, folder in report["folders"].items()
-                      if name == "Android/media" or name.startswith("Android/media/"))
+    media_bytes = report["folders"].get("Android/media", {}).get("bytes", 0)
     hevc_bytes = report["totals"]["kinds"]["video_hevc"]["bytes"]
 
     levers = []
@@ -475,6 +505,8 @@ def scan(roots, *, state_dir=None, progress=None):
             progress(roots_done=root_index + 1, roots_total=len(roots),
                      files=report["totals"]["files"], bytes=report["totals"]["bytes"])
 
+    _aggregate_android_sections(report)
+
     # Reuse the existing duplicate-media detector. It hashes only equal-size
     # candidates and reports hypothetical savings; it never unlinks anything.
     duplicate_errors = []
@@ -530,6 +562,10 @@ def print_summary(report):
         kinds = [f"{kind}:{value['files']}/{_human_bytes(value['bytes'])}"
                  for kind, value in data["kinds"].items() if value["files"]]
         suffix = f" | {data['unreadable']}" if data.get("unreadable") else ""
+        if data.get("unreadable_subfolders"):
+            suffix += f" | {len(data['unreadable_subfolders'])} unreadable package(s)"
+        if data.get("includes_subfolders"):
+            suffix += " | includes package rows"
         print(f"{folder} | {data['files']} | {_human_bytes(data['bytes'])} | "
               + (", ".join(kinds) or "—") + suffix)
     freed = report["already_freed"]
