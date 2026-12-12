@@ -1,4 +1,5 @@
 """Read-only phone storage map on generated files and isolated journals."""
+import contextlib
 import io
 import json
 import os
@@ -107,7 +108,16 @@ class StorageMapTests(unittest.TestCase):
         self.assertEqual(report["photo_refusal_reasons"]["already_quality_60"], 1)
         self.assertEqual(report["already_freed"]["archive_resave_bytes"], 207)
         self.assertEqual(report["already_freed"]["archive_dupes_bytes"], 500)
+        self.assertEqual(report["already_freed"]["archive_resave_files"], 1)
+        self.assertEqual(report["already_freed"]["archive_dupe_files"], 1)
         self.assertEqual(report["already_freed"]["video_shrink_bytes"], 300)
+        self.assertEqual(report["already_freed"]["video_shrink_files"], 1)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            sm.print_summary(report)
+        self.assertIn("DCIM", output.getvalue())
+        self.assertIn("Already freed:", output.getvalue())
+        self.assertIn("Largest remaining storage observations:", output.getvalue())
         self.assertAlmostEqual(report["opportunities"]["q92_resave"]["ratio"], 0.207)
         self.assertAlmostEqual(report["opportunities"]["h264_to_hevc"]["ratio"], 0.3)
         self.assertEqual(report["opportunities"]["android_media_bytes"], 500)
@@ -123,7 +133,7 @@ class StorageMapTests(unittest.TestCase):
         with mock.patch.object(sm.video_preview, "ffprobe", side_effect=probe):
             report = sm.scan([self.root], state_dir=self.base / "empty-state")
         kinds = report["totals"]["kinds"]
-        self.assertEqual(kinds["video_h264"]["files"], 1)
+        self.assertEqual(kinds["video_h264"]["files"], 2)
         self.assertEqual(kinds["video_hevc"]["files"], 1)
         self.assertEqual(kinds["video_other"]["files"], 1)
         self.assertEqual(report["opportunities"]["h264_to_hevc"]["ratio"], 0.0)
