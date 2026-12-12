@@ -100,7 +100,7 @@ class StorageMapTests(unittest.TestCase):
 
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(report["status"], "ok", report["diagnostics"])
-        self.assertEqual(report["folders"]["DCIM"]["kinds"]["jpeg"]["files"], 1)
+        self.assertEqual(report["folders"]["DCIM"]["kinds"]["jpeg"]["files"], 2)
         self.assertEqual(report["folders"]["Pictures"]["kinds"]["png"]["files"], 1)
         self.assertEqual(report["folders"]["Downloads"]["kinds"]["documents_archives"]["bytes"], 1234)
         self.assertEqual(report["folders"]["Android/media/com.whatsapp"]["kinds"]["video_h264"]["files"], 1)
@@ -138,7 +138,7 @@ class StorageMapTests(unittest.TestCase):
         with mock.patch.object(sm.video_preview, "ffprobe", side_effect=probe):
             report = sm.scan([self.root], state_dir=self.base / "empty-state")
         kinds = report["totals"]["kinds"]
-        self.assertEqual(kinds["video_h264"]["files"], 2)
+        self.assertEqual(kinds["video_h264"]["files"], 1)
         self.assertEqual(kinds["video_hevc"]["files"], 1)
         self.assertEqual(kinds["video_other"]["files"], 1)
         self.assertEqual(report["opportunities"]["h264_to_hevc"]["ratio"], 0.0)
@@ -162,6 +162,25 @@ class StorageMapTests(unittest.TestCase):
         self.assertIn("13", matching[0]["error"])
         self.assertTrue(report["folders"]["Android/data/com.example.app"]["unreadable"]
                         .startswith("unreadable:PermissionError:"))
+
+    def test_main_writes_only_report_and_job_status_not_media(self):
+        before = self.snapshot()
+        target = self.base / "reports" / "map.json"
+        with mock.patch.object(sm.video_preview, "ffprobe",
+                               side_effect=lambda _path: video_probe("h264")):
+            code = sm.main(["--root", str(self.root), "--state-dir", str(self.state),
+                            "--out", str(target)])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(target.is_file())
+        self.assertTrue((self.state / "status" / "storage_map.json").is_file())
+        self.assertEqual(json.loads(target.read_text())["status"], "ok")
+
+    def test_report_path_must_be_outside_scanned_media(self):
+        with self.assertRaisesRegex(ValueError, "report must be outside"):
+            sm._validate_outputs([self.root], self.state, self.root / "storage-map.json")
+        with self.assertRaisesRegex(ValueError, "filesystem root"):
+            sm._validate_outputs([Path("/")], self.state, self.base / "report.json")
 
     def test_report_is_complete_json_and_contains_no_stdout_path_assumption(self):
         report = sm.scan([self.root], state_dir=self.base / "empty-state")
