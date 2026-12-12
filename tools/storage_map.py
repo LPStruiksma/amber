@@ -237,13 +237,14 @@ def _scan_android(android, report, seen):
             _unreadable(report, f"Android/{section}", section_path, exc)
             continue
         for child in child_entries:
-            bucket = f"Android/{section}/{child.name}" if child.is_dir(follow_symlinks=False) else f"Android/{section}"
             try:
                 child_info = child.stat(follow_symlinks=False)
             except OSError as exc:
                 _diagnostic(report, "stat", child.path, exc)
                 report["stat_error_count"] += 1
                 continue
+            bucket = (f"Android/{section}/{child.name}"
+                      if stat.S_ISDIR(child_info.st_mode) else f"Android/{section}")
             if stat.S_ISDIR(child_info.st_mode):
                 _scan_directory(Path(child.path), bucket, report, seen)
             elif stat.S_ISREG(child_info.st_mode):
@@ -262,6 +263,7 @@ def _empty_report(roots):
         "video_refusal_reasons": Counter(),
         "stat_error_count": 0, "repeated_file_references": 0,
         "unreadable_folders": [], "diagnostics": [],
+        "_started": time.monotonic(),
     }
 
 
@@ -299,6 +301,16 @@ def _journal_saved_bytes(rows):
     return saved
 
 
+def _history_archive_categories(rows):
+    resave = dupes = 0
+    for row in rows.values():
+        if row.get("state") == "committed" and str(row.get("method", "")).startswith("resave_q92"):
+            resave += int(row.get("saved_bytes", 0) or 0)
+        elif row.get("state") == "deleted":
+            dupes += int(row.get("size", 0) or 0)
+    return resave, dupes
+
+
 def _history_ratio(rows, *, method_prefix=None):
     old_bytes = saved_bytes = 0
     for row in rows.values():
@@ -321,8 +333,11 @@ def _history_ratio(rows, *, method_prefix=None):
 def read_history(state_dir, report):
     archive_rows = _journal_rows(Path(state_dir) / ARCHIVE_JOURNAL, report)
     video_rows = _journal_rows(Path(state_dir) / VIDEO_JOURNAL, report)
+    archive_resave, archive_dupes = _history_archive_categories(archive_rows)
     return {
         "archive_saved_bytes": _journal_saved_bytes(archive_rows),
+        "archive_resave_bytes": archive_resave,
+        "archive_dupes_bytes": archive_dupes,
         "video_saved_bytes": _journal_saved_bytes(video_rows),
         "q92_ratio": _history_ratio(archive_rows, method_prefix="resave_q92"),
         "hevc_ratio": _history_ratio(video_rows),
@@ -418,6 +433,8 @@ def scan(roots, *, state_dir=None, progress=None):
 
     history = read_history(state_dir or STATE_DIR, report)
     report["already_freed"] = {
+        "archive_resave_bytes": history["archive_resave_bytes"],
+        "archive_dupes_bytes": history["archive_dupes_bytes"],
         "archive_shrink_bytes": history["archive_saved_bytes"],
         "video_shrink_bytes": history["video_saved_bytes"],
         "total_bytes": history["archive_saved_bytes"] + history["video_saved_bytes"]
@@ -444,8 +461,9 @@ def print_summary(report):
         suffix = f" | {data['unreadable']}" if data.get("unreadable") else ""
         print(f"{folder} | " + " | ".join(cells) + suffix)
     freed = report["already_freed"]
-    print(f"Already freed: archive/photo { _human_bytes(freed['archive_shrink_bytes']) }; "
-          f"video { _human_bytes(freed['video_shrink_bytes']) }.")
+    print(f"Already freed: Q92 re-save {_human_bytes(freed['archive_resave_bytes'])}; "
+          f"duplicates {_human_bytes(freed['archive_dupes_bytes'])}; "
+          f"video {_human_bytes(freed['video_shrink_bytes'])}.")
     print("Largest remaining storage observations:")
     for item in report["opportunities"]["biggest_levers"]:
         print(f"- {item['name']}: {_human_bytes(item['bytes'])} — {item['detail']}.")
@@ -489,7 +507,9 @@ def main(argv=None):
         report = scan(roots, state_dir=args.state_dir,
                       progress=lambda **counts: status.progress(**counts))
         write_report(args.out, report)
-        status.finish(report, str(Path(args.out).expanduser().absolute()))
+        # The status file is a shared diagnostic surface; keep owner paths in the
+        # local report, not in the job-status record.
+        status.finish(report, Path(args.out).name)
     except KeyboardInterrupt as exc:
         status.crashed(exc)
         print("Interrupted. No report was published.", file=sys.stderr)
