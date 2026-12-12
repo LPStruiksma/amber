@@ -246,7 +246,8 @@ def _scan_android(android, report, seen):
             try:
                 child_info = child.stat(follow_symlinks=False)
             except OSError as exc:
-                _diagnostic(report, "stat", child.path, exc)
+                _unreadable(report, f"Android/{section}/{child.name}",
+                            Path(child.path), exc)
                 report["stat_error_count"] += 1
                 continue
             bucket = (f"Android/{section}/{child.name}"
