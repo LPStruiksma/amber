@@ -121,6 +121,7 @@ class StorageMapTests(unittest.TestCase):
             sm.print_summary(report)
         self.assertIn("DCIM", output.getvalue())
         self.assertIn("Already freed:", output.getvalue())
+        self.assertIn("Q92 photo refusal reasons: already_quality_60=1", output.getvalue())
         self.assertIn("Largest remaining storage observations:", output.getvalue())
         self.assertIn("Exact duplicate media", output.getvalue())
         self.assertAlmostEqual(report["opportunities"]["q92_resave"]["ratio"], 0.207)
