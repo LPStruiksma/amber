@@ -181,6 +181,8 @@ class StorageMapTests(unittest.TestCase):
             sm._validate_outputs([self.root], self.state, self.root / "storage-map.json")
         with self.assertRaisesRegex(ValueError, "filesystem root"):
             sm._validate_outputs([Path("/")], self.state, self.base / "report.json")
+        with self.assertRaisesRegex(ValueError, "AMBER state directory"):
+            sm._validate_outputs([self.root], self.state, self.state / "archive_journal.jsonl")
 
     def test_report_is_complete_json_and_contains_no_stdout_path_assumption(self):
         report = sm.scan([self.root], state_dir=self.base / "empty-state")
