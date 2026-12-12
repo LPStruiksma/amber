@@ -1,3 +1,10 @@
+## Read-only storage map (amber#70) — 2026-12-12
+`python tools/storage_map.py` inventories the shared-storage root (`/storage/emulated/0` by default) plus any owner-named folders. It reports per-folder file counts and bytes by JPEG, HEIC/HEIF, PNG, other images, H.264/HEVC/other video, audio, documents/archives and other. The Android subtree keeps `Android/media/<package>`, `Android/data/<package>` and `Android/obb/<package>` visible; unreadable folders retain their exact local error text. Symlinks are not followed.
+
+The command is read-only with respect to media: it does not encode, replace, rename or delete anything. It reuses `archive_shrink.header_quality`/`check_source` for Q92 eligibility and `video_preview.eligibility` after `ffprobe`, without running an encoder. Journal totals distinguish Q92 re-save, duplicate removals and video savings. The Q92 estimate uses the journal ratio or the #61 measured 20.7% fallback; HEVC savings use the video-shrink journal ratio or 0 when no sample exists. The three largest observations include non-AMBER storage such as `Android/media` and already-efficient HEVC.
+
+The complete JSON report (including local paths and raw diagnostics) stays on the phone; stdout is an aggregate summary. Only coarse progress and stop status go to the existing `job_status` store. No private media, paths or phone report are published to GitHub. Host synthetic regression coverage is in `tests/test_storage_map.py`; a real phone scan remains the post-merge live check and is not implied by CI.
+
 # Integration status
 
 ## Phone job status, stops and installed revision (amber#66, R-LIVE) — 2026-12-10
