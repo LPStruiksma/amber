@@ -124,6 +124,7 @@ class StorageMapTests(unittest.TestCase):
         self.assertIn("Q92 photo refusal reasons: already_quality_60=1", output.getvalue())
         self.assertIn("Largest remaining storage observations:", output.getvalue())
         self.assertIn("Exact duplicate media", output.getvalue())
+        print("\nGenerated storage-map fixture output:\n" + output.getvalue())
         self.assertAlmostEqual(report["opportunities"]["q92_resave"]["ratio"], 0.207)
         self.assertAlmostEqual(report["opportunities"]["h264_to_hevc"]["ratio"], 0.3)
         self.assertEqual(report["opportunities"]["exact_duplicates"]["extra_files"], 1)
