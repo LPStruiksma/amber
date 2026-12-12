@@ -446,9 +446,6 @@ def scan(roots, *, state_dir=None, progress=None):
     report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
     report["status"] = "partial" if report["unreadable_folders"] or report["diagnostics"] else "ok"
     report["stop_reason"] = "complete" if report["status"] == "ok" else "incomplete_scan"
-    # JobStatus summarises these exact diagnostic texts and points to this
-    # local report for the full path/trace records.
-    report["failures"] = report["diagnostics"]
     report["elapsed_seconds"] = round(time.monotonic() - report.pop("_started", time.monotonic()), 1)
     return report
 
@@ -511,9 +508,15 @@ def main(argv=None):
         report = scan(roots, state_dir=args.state_dir,
                       progress=lambda **counts: status.progress(**counts))
         write_report(args.out, report)
-        # The status file is a shared diagnostic surface; keep owner paths in the
-        # local report, not in the job-status record.
-        status.finish(report, Path(args.out).name)
+        # The status file is a shared diagnostic surface; keep full OS text,
+        # traces and owner paths in the local report. This bounded status copy
+        # names the failing stage and points to the exact local diagnostic record.
+        status_report = dict(report)
+        status_report["failures"] = [
+            {"error": f"{item['stage']}: full diagnostic in {Path(args.out).name}"}
+            for item in report["diagnostics"]
+        ]
+        status.finish(status_report, Path(args.out).name)
     except KeyboardInterrupt as exc:
         status.crashed(exc)
         print("Interrupted. No report was published.", file=sys.stderr)
