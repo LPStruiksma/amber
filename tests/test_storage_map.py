@@ -53,6 +53,7 @@ class StorageMapTests(unittest.TestCase):
         (self.root / "Android" / "obb" / "com.example.game").mkdir(parents=True)
         self.files = {
             self.root / "DCIM" / "photo.jpg": jpeg(1),
+            self.root / "DCIM" / "photo-copy.jpg": jpeg(1),
             self.root / "Pictures" / "old.jpg": jpeg(2, quality=60),
             self.root / "Pictures" / "cover.png": b"\x89PNG\r\n\x1a\nsynthetic",
             self.root / "Downloads" / "archive.zip": b"Z" * 1234,
@@ -118,8 +119,12 @@ class StorageMapTests(unittest.TestCase):
         self.assertIn("DCIM", output.getvalue())
         self.assertIn("Already freed:", output.getvalue())
         self.assertIn("Largest remaining storage observations:", output.getvalue())
+        self.assertIn("Exact duplicate media", output.getvalue())
         self.assertAlmostEqual(report["opportunities"]["q92_resave"]["ratio"], 0.207)
         self.assertAlmostEqual(report["opportunities"]["h264_to_hevc"]["ratio"], 0.3)
+        self.assertEqual(report["opportunities"]["exact_duplicates"]["extra_files"], 1)
+        self.assertEqual(report["opportunities"]["exact_duplicates"]["estimated_saved_bytes"],
+                         len(jpeg(1)))
         self.assertEqual(report["opportunities"]["android_media_bytes"], 500)
 
     def test_video_codec_split_and_default_hevc_estimate_zero(self):
