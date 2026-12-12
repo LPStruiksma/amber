@@ -92,6 +92,9 @@ def _add_file(report, bucket, kind, size):
     total["bytes"] += size
     total["kinds"][kind]["files"] += 1
     total["kinds"][kind]["bytes"] += size
+    callback = report.get("_progress_callback")
+    if callback and total["files"] % 100 == 0:
+        callback(phase="inventory", files=total["files"], bytes=total["bytes"])
 
 
 def _diagnostic(report, stage, path, exc, *, trace=True):
@@ -435,6 +438,8 @@ def _validate_outputs(roots, state_dir, output):
 def scan(roots, *, state_dir=None, progress=None):
     roots = [Path(root).expanduser().absolute() for root in roots]
     report = _empty_report(roots)
+    if progress:
+        report["_progress_callback"] = progress
     seen = set()
     duplicate_roots = []
     for root_index, root in enumerate(roots):
@@ -509,6 +514,7 @@ def scan(roots, *, state_dir=None, progress=None):
     report["photo_refusal_reasons"] = dict(report["photo_refusal_reasons"].most_common())
     report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
     report["duplicate_refusal_reasons"] = dict(report["duplicate_refusal_reasons"].most_common())
+    report.pop("_progress_callback", None)
     report["status"] = "partial" if report["unreadable_folders"] or report["diagnostics"] else "ok"
     report["stop_reason"] = "complete" if report["status"] == "ok" else "incomplete_scan"
     report["elapsed_seconds"] = round(time.monotonic() - report.pop("_started", time.monotonic()), 1)
