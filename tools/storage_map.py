@@ -575,6 +575,15 @@ def scan(roots, *, state_dir=None, progress=None):
     return report
 
 
+def _compact_reason_counts(reasons):
+    counts = Counter()
+    for reason, count in reasons.items():
+        # Keep stdout aggregate-only; the exact text and path remain in JSON.
+        label = str(reason).split(" ", 1)[0].split(":", 1)[0]
+        counts[label] += count
+    return counts
+
+
 def print_summary(report):
     print("AMBER storage map — read-only")
     print(f"Scanned {report['totals']['files']} files ({_human_bytes(report['totals']['bytes'])}).")
@@ -592,7 +601,16 @@ def print_summary(report):
     freed = report["already_freed"]
     print(f"Already freed: Q92 re-save {freed['archive_resave_files']} files / {_human_bytes(freed['archive_resave_bytes'])}; "
           f"duplicates {freed['archive_dupe_files']} files / {_human_bytes(freed['archive_dupes_bytes'])}; "
-          f"video {freed['video_shrink_files']} files / {_human_bytes(freed['video_shrink_bytes'])}.")
+          f"video {freed['video_shrink_files']} files / {_human_bytes(freed['video_shrink_bytes'])}; "
+          f"combined {_human_bytes(freed['total_bytes'])}.")
+    for lever, reasons in (
+            ("Q92 photo", report["photo_refusal_reasons"]),
+            ("H.264 to HEVC", report["video_refusal_reasons"]),
+            ("Exact duplicate", report["duplicate_refusal_reasons"])):
+        compact = _compact_reason_counts(reasons)
+        if compact:
+            counts = ", ".join(f"{name}={count}" for name, count in compact.most_common())
+            print(f"{lever} refusal reasons: {counts} (full text in JSON).")
     print("Largest remaining storage observations:")
     for item in report["opportunities"]["biggest_levers"]:
         print(f"- {item['name']}: {_human_bytes(item['bytes'])} — {item['detail']}.")
