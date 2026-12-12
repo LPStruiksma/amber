@@ -445,6 +445,10 @@ def scan(roots, *, state_dir=None, progress=None):
     report["photo_refusal_reasons"] = dict(report["photo_refusal_reasons"].most_common())
     report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
     report["status"] = "partial" if report["unreadable_folders"] or report["diagnostics"] else "ok"
+    report["stop_reason"] = "complete" if report["status"] == "ok" else "incomplete_scan"
+    # JobStatus summarises these exact diagnostic texts and points to this
+    # local report for the full path/trace records.
+    report["failures"] = report["diagnostics"]
     report["elapsed_seconds"] = round(time.monotonic() - report.pop("_started", time.monotonic()), 1)
     return report
 
