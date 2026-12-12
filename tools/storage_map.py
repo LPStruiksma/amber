@@ -302,13 +302,15 @@ def _journal_saved_bytes(rows):
 
 
 def _history_archive_categories(rows):
-    resave = dupes = 0
+    resave = dupes = resave_files = duplicate_files = 0
     for row in rows.values():
         if row.get("state") == "committed" and str(row.get("method", "")).startswith("resave_q92"):
             resave += int(row.get("saved_bytes", 0) or 0)
+            resave_files += 1
         elif row.get("state") == "deleted":
             dupes += int(row.get("size", 0) or 0)
-    return resave, dupes
+            duplicate_files += 1
+    return resave, dupes, resave_files, duplicate_files
 
 
 def _history_ratio(rows, *, method_prefix=None):
@@ -333,12 +335,16 @@ def _history_ratio(rows, *, method_prefix=None):
 def read_history(state_dir, report):
     archive_rows = _journal_rows(Path(state_dir) / ARCHIVE_JOURNAL, report)
     video_rows = _journal_rows(Path(state_dir) / VIDEO_JOURNAL, report)
-    archive_resave, archive_dupes = _history_archive_categories(archive_rows)
+    archive_resave, archive_dupes, archive_resave_files, archive_dupe_files = _history_archive_categories(archive_rows)
+    video_files = sum(1 for row in video_rows.values() if row.get("state") == "committed")
     return {
         "archive_saved_bytes": _journal_saved_bytes(archive_rows),
         "archive_resave_bytes": archive_resave,
         "archive_dupes_bytes": archive_dupes,
+        "archive_resave_files": archive_resave_files,
+        "archive_dupe_files": archive_dupe_files,
         "video_saved_bytes": _journal_saved_bytes(video_rows),
+        "video_files": video_files,
         "q92_ratio": _history_ratio(archive_rows, method_prefix="resave_q92"),
         "hevc_ratio": _history_ratio(video_rows),
         "archive_rows": len(archive_rows), "video_rows": len(video_rows)
@@ -435,8 +441,11 @@ def scan(roots, *, state_dir=None, progress=None):
     report["already_freed"] = {
         "archive_resave_bytes": history["archive_resave_bytes"],
         "archive_dupes_bytes": history["archive_dupes_bytes"],
+        "archive_resave_files": history["archive_resave_files"],
+        "archive_dupe_files": history["archive_dupe_files"],
         "archive_shrink_bytes": history["archive_saved_bytes"],
         "video_shrink_bytes": history["video_saved_bytes"],
+        "video_shrink_files": history["video_files"],
         "total_bytes": history["archive_saved_bytes"] + history["video_saved_bytes"]
     }
     report["journal_rows"] = {"archive_shrink": history["archive_rows"],
@@ -462,9 +471,9 @@ def print_summary(report):
         suffix = f" | {data['unreadable']}" if data.get("unreadable") else ""
         print(f"{folder} | " + " | ".join(cells) + suffix)
     freed = report["already_freed"]
-    print(f"Already freed: Q92 re-save {_human_bytes(freed['archive_resave_bytes'])}; "
-          f"duplicates {_human_bytes(freed['archive_dupes_bytes'])}; "
-          f"video {_human_bytes(freed['video_shrink_bytes'])}.")
+    print(f"Already freed: Q92 re-save {freed['archive_resave_files']} files / {_human_bytes(freed['archive_resave_bytes'])}; "
+          f"duplicates {freed['archive_dupe_files']} files / {_human_bytes(freed['archive_dupes_bytes'])}; "
+          f"video {freed['video_shrink_files']} files / {_human_bytes(freed['video_shrink_bytes'])}.")
     print("Largest remaining storage observations:")
     for item in report["opportunities"]["biggest_levers"]:
         print(f"- {item['name']}: {_human_bytes(item['bytes'])} — {item['detail']}.")
