@@ -1,0 +1,508 @@
+"""Read-only storage inventory and opportunity estimate for AMBER.
+
+The report is local to the phone. No media file is opened for writing, replaced,
+renamed or deleted. The only writes are the completed JSON report and the normal
+AMBER job-status file. Video codec inspection uses ffprobe; eligibility is checked
+with video_preview.eligibility and does not encode.
+"""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+import traceback
+
+try:
+    from . import archive_shrink
+    from . import job_status
+    from . import video_preview
+except ImportError:
+    import archive_shrink
+    import job_status
+    import video_preview
+
+try:
+    import video_shrink
+    VIDEO_MIN_BYTES = video_shrink.MIN_BYTES
+except ImportError:
+    VIDEO_MIN_BYTES = 20 * 1000 * 1000
+
+SCHEMA_VERSION = 1
+DEFAULT_ROOT = "/storage/emulated/0"
+STATE_DIR = Path.home() / ".local/share/amber"
+ARCHIVE_JOURNAL = "archive_journal.jsonl"
+VIDEO_JOURNAL = "video_shrink.jsonl"
+
+IMAGE_JPEG = {".jpg", ".jpeg"}
+IMAGE_HEIF = {".heic", ".heif"}
+IMAGE_PNG = {".png"}
+IMAGE_OTHER = {".gif", ".webp", ".bmp", ".tif", ".tiff", ".dng", ".raw", ".cr2",
+               ".nef", ".arw", ".orf", ".rw2", ".avif"}
+AUDIO = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma", ".amr"}
+DOCUMENTS = {
+    ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md", ".csv", ".xls",
+    ".xlsx", ".ods", ".ppt", ".pptx", ".odp", ".epub", ".json", ".xml",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz",
+    ".iso", ".apk", ".db", ".sqlite", ".html", ".htm"
+}
+VIDEO_EXT = video_preview.VIDEO_EXT
+VIDEO_TYPES = ("video_h264", "video_hevc", "video_other")
+KINDS = ("jpeg", "heic_heif", "png", "other_images", *VIDEO_TYPES,
+         "audio", "documents_archives", "other")
+GIB = 1024 ** 3
+GB = 1_000_000_000
+
+
+def classify_extension(path):
+    ext = path.suffix.casefold()
+    if ext in IMAGE_JPEG:
+        return "jpeg"
+    if ext in IMAGE_HEIF:
+        return "heic_heif"
+    if ext in IMAGE_PNG:
+        return "png"
+    if ext in IMAGE_OTHER:
+        return "other_images"
+    if ext in AUDIO:
+        return "audio"
+    if ext in DOCUMENTS:
+        return "documents_archives"
+    if ext in VIDEO_EXT:
+        return "video_other"
+    return "other"
+
+
+def _new_bucket():
+    return {"files": 0, "bytes": 0,
+            "kinds": {kind: {"files": 0, "bytes": 0} for kind in KINDS}}
+
+
+def _add_file(report, bucket, kind, size):
+    row = report["folders"].setdefault(bucket, _new_bucket())
+    row["files"] += 1
+    row["bytes"] += size
+    row["kinds"][kind]["files"] += 1
+    row["kinds"][kind]["bytes"] += size
+    total = report["totals"]
+    total["files"] += 1
+    total["bytes"] += size
+    total["kinds"][kind]["files"] += 1
+    total["kinds"][kind]["bytes"] += size
+
+
+def _diagnostic(report, stage, path, exc, *, trace=True):
+    item = {"stage": stage, "path": str(path),
+            "error": f"{type(exc).__name__}: {exc}"}
+    if trace:
+        item["trace"] = traceback.format_exc()
+    report["diagnostics"].append(item)
+
+
+def _unreadable(report, bucket, path, exc):
+    report["unreadable_folders"].append({
+        "folder": str(path), "error": f"{type(exc).__name__}: {exc}",
+        "unreadable": f"unreadable:{type(exc).__name__}: {exc}"
+    })
+    report["folders"].setdefault(bucket, _new_bucket())
+    report["folders"][bucket]["unreadable"] = f"unreadable:{type(exc).__name__}: {exc}"
+    _diagnostic(report, "list_directory", path, exc)
+
+
+def _video_details(path, size, report):
+    """Probe once, then reuse the result for the existing eligibility rules."""
+    try:
+        probed = video_preview.ffprobe(path)
+    except Exception as exc:
+        _diagnostic(report, "ffprobe", path, exc)
+        report["video_refusal_reasons"][f"ffprobe:{type(exc).__name__}: {exc}"] += 1
+        return "video_other", None
+
+    streams = probed.get("streams", [])
+    videos = [s for s in streams if s.get("codec_type") == "video"]
+    codec = videos[0].get("codec_name") if videos else None
+    kind = ("video_h264" if codec == "h264" else
+            "video_hevc" if codec in ("hevc", "h265") else "video_other")
+    details, reason = video_preview.eligibility(
+        path, size, VIDEO_MIN_BYTES, probe=lambda _path: probed)
+    if details is None:
+        report["video_refusal_reasons"][reason] += 1
+    else:
+        report["video_eligible_files"] += 1
+        report["video_eligible_bytes"] += size
+    return kind, details
+
+
+def _photo_opportunity(path, size, report):
+    """Apply archive_shrink's read-only Q92 skip checks without encoding."""
+    try:
+        quality = archive_shrink.header_quality(path)
+        if quality is None:
+            report["photo_refusal_reasons"]["no_quantization_table"] += 1
+            return
+        if quality <= archive_shrink.QUALITY:
+            report["photo_refusal_reasons"][f"already_quality_{quality}"] += 1
+            return
+        raw = path.read_bytes()
+        archive_shrink.check_source(raw, archive_shrink.QUALITY)
+        from PIL import Image
+        with Image.open(path) as image:
+            if image.width * image.height > archive_shrink.MAX_PIXELS:
+                report["photo_refusal_reasons"]["too_large"] += 1
+                return
+            if image.mode not in ("RGB", "L"):
+                report["photo_refusal_reasons"][f"unsupported_mode:{image.mode}"] += 1
+                return
+        report["photo_eligible_files"] += 1
+        report["photo_eligible_bytes"] += size
+    except Exception as exc:
+        reason = str(exc) or f"{type(exc).__name__}: {exc}"
+        report["photo_refusal_reasons"][reason] += 1
+        # A refusal is expected for specific trailer/metadata rules; still retain
+        # unexpected I/O/decoder failures in the full local diagnostic record.
+        if isinstance(exc, (OSError, MemoryError)):
+            _diagnostic(report, "q92_eligibility", path, exc)
+
+
+def _inspect_file(entry, bucket, info, report, seen):
+    if not stat.S_ISREG(info.st_mode):
+        return
+    identity = (info.st_dev, info.st_ino)
+    if identity in seen:
+        report["repeated_file_references"] += 1
+        return
+    seen.add(identity)
+    path = Path(entry.path)
+    size = info.st_size
+    kind = classify_extension(path)
+    if path.suffix.casefold() in VIDEO_EXT:
+        kind, _ = _video_details(path, size, report)
+    elif kind == "jpeg":
+        _photo_opportunity(path, size, report)
+    _add_file(report, bucket, kind, size)
+
+
+def _scan_directory(path, bucket, report, seen):
+    try:
+        with os.scandir(path) as iterator:
+            entries = sorted(iterator, key=lambda item: item.name.casefold())
+    except OSError as exc:
+        _unreadable(report, bucket, path, exc)
+        return
+    for entry in entries:
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            _diagnostic(report, "stat", entry.path, exc)
+            report["stat_error_count"] += 1
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            _scan_directory(Path(entry.path), bucket, report, seen)
+        elif stat.S_ISREG(info.st_mode):
+            _inspect_file(entry, bucket, info, report, seen)
+        # Symlinks and special files are observed but never followed/opened.
+
+
+def _scan_android(android, report, seen):
+    """Keep media, data and obb visible as separate read-only storage areas."""
+    try:
+        with os.scandir(android) as iterator:
+            entries = sorted(iterator, key=lambda item: item.name.casefold())
+    except OSError as exc:
+        _unreadable(report, "Android", android, exc)
+        return
+    special = {"media", "data", "obb"}
+    for entry in entries:
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            _diagnostic(report, "stat", entry.path, exc)
+            report["stat_error_count"] += 1
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            if stat.S_ISREG(info.st_mode):
+                _inspect_file(entry, "Android", info, report, seen)
+            continue
+        section = entry.name.casefold()
+        if section not in special:
+            _scan_directory(Path(entry.path), "Android", report, seen)
+            continue
+        section_path = Path(entry.path)
+        try:
+            with os.scandir(section_path) as children:
+                child_entries = sorted(children, key=lambda item: item.name.casefold())
+        except OSError as exc:
+            _unreadable(report, f"Android/{section}", section_path, exc)
+            continue
+        for child in child_entries:
+            bucket = f"Android/{section}/{child.name}" if child.is_dir(follow_symlinks=False) else f"Android/{section}"
+            try:
+                child_info = child.stat(follow_symlinks=False)
+            except OSError as exc:
+                _diagnostic(report, "stat", child.path, exc)
+                report["stat_error_count"] += 1
+                continue
+            if stat.S_ISDIR(child_info.st_mode):
+                _scan_directory(Path(child.path), bucket, report, seen)
+            elif stat.S_ISREG(child_info.st_mode):
+                _inspect_file(child, bucket, child_info, report, seen)
+
+
+def _empty_report(roots):
+    return {
+        "schema_version": SCHEMA_VERSION, "status": "scanning", "read_only": True,
+        "roots": [str(root) for root in roots],
+        "folders": {}, "totals": {"files": 0, "bytes": 0,
+                                  "kinds": {kind: {"files": 0, "bytes": 0} for kind in KINDS}},
+        "photo_eligible_files": 0, "photo_eligible_bytes": 0,
+        "photo_refusal_reasons": Counter(),
+        "video_eligible_files": 0, "video_eligible_bytes": 0,
+        "video_refusal_reasons": Counter(),
+        "stat_error_count": 0, "repeated_file_references": 0,
+        "unreadable_folders": [], "diagnostics": [],
+    }
+
+
+def _journal_rows(path, report):
+    """Return the last durable row for each path; journal reads never write state."""
+    rows = {}
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            for number, line in enumerate(stream, 1):
+                try:
+                    row = json.loads(line)
+                    name = row.get("path")
+                    if name:
+                        rows[name] = row
+                except (ValueError, TypeError) as exc:
+                    report["diagnostics"].append({
+                        "stage": "journal_parse", "path": str(path), "line": number,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "trace": traceback.format_exc()
+                    })
+    except FileNotFoundError:
+        return rows
+    except OSError as exc:
+        _diagnostic(report, "journal_read", path, exc)
+    return rows
+
+
+def _journal_saved_bytes(rows):
+    saved = 0
+    for row in rows.values():
+        if row.get("state") == "committed":
+            saved += int(row.get("saved_bytes", 0) or 0)
+        elif row.get("state") == "deleted":
+            saved += int(row.get("size", 0) or 0)
+    return saved
+
+
+def _history_ratio(rows, *, method_prefix=None):
+    old_bytes = saved_bytes = 0
+    for row in rows.values():
+        if row.get("state") != "committed":
+            continue
+        if method_prefix and not str(row.get("method", "")).startswith(method_prefix):
+            continue
+        old = row.get("old") or {}
+        binding = old.get("stat") or []
+        if len(binding) < 3:
+            continue
+        size = int(binding[2] or 0)
+        saved = int(row.get("saved_bytes", 0) or 0)
+        if size > 0 and saved > 0:
+            old_bytes += size
+            saved_bytes += saved
+    return (saved_bytes / old_bytes) if old_bytes else None
+
+
+def read_history(state_dir, report):
+    archive_rows = _journal_rows(Path(state_dir) / ARCHIVE_JOURNAL, report)
+    video_rows = _journal_rows(Path(state_dir) / VIDEO_JOURNAL, report)
+    return {
+        "archive_saved_bytes": _journal_saved_bytes(archive_rows),
+        "video_saved_bytes": _journal_saved_bytes(video_rows),
+        "q92_ratio": _history_ratio(archive_rows, method_prefix="resave_q92"),
+        "hevc_ratio": _history_ratio(video_rows),
+        "archive_rows": len(archive_rows), "video_rows": len(video_rows)
+    }
+
+
+def _human_bytes(value):
+    return f"{value / GB:.2f} GB"
+
+
+def _build_opportunities(report, history):
+    q92_ratio = history["q92_ratio"]
+    q92_source = "archive_shrink journal" if q92_ratio is not None else "amber#61 measured baseline (20.7%)"
+    if q92_ratio is None:
+        q92_ratio = 0.207
+    hevc_ratio = history["hevc_ratio"]
+    hevc_source = "video_shrink journal" if hevc_ratio is not None else "no journal sample; estimate defaults to 0"
+    if hevc_ratio is None:
+        hevc_ratio = 0.0
+
+    photo_estimate = int(report["photo_eligible_bytes"] * q92_ratio)
+    video_estimate = int(report["video_eligible_bytes"] * hevc_ratio)
+    media_bytes = sum(folder["bytes"] for name, folder in report["folders"].items()
+                      if name == "Android/media" or name.startswith("Android/media/"))
+    hevc_bytes = report["totals"]["kinds"]["video_hevc"]["bytes"]
+
+    levers = []
+    if report["photo_eligible_bytes"]:
+        levers.append({"name": "Q92 photo re-save", "bytes": photo_estimate,
+                       "detail": f"{report['photo_eligible_files']} eligible JPEGs; measured ratio {q92_ratio:.1%} ({q92_source})"})
+    if report["video_eligible_bytes"]:
+        levers.append({"name": "H.264 to HEVC", "bytes": video_estimate,
+                       "detail": f"{report['video_eligible_files']} eligible videos; ratio {hevc_ratio:.1%} ({hevc_source})"})
+    if media_bytes:
+        levers.append({"name": "Android/media", "bytes": media_bytes,
+                       "detail": "media stored outside AMBER's usual named archive folders"})
+    if hevc_bytes:
+        levers.append({"name": "Already-HEVC video", "bytes": hevc_bytes,
+                       "detail": "already HEVC; not a current AMBER re-encode opportunity"})
+    levers.sort(key=lambda item: (-item["bytes"], item["name"]))
+    return {
+        "q92_resave": {"eligible_files": report["photo_eligible_files"],
+                       "eligible_bytes": report["photo_eligible_bytes"],
+                       "estimated_saved_bytes": photo_estimate, "ratio": q92_ratio,
+                       "ratio_source": q92_source,
+                       "refusal_reason_counts": dict(report["photo_refusal_reasons"].most_common())},
+        "h264_to_hevc": {"eligible_files": report["video_eligible_files"],
+                         "eligible_bytes": report["video_eligible_bytes"],
+                         "estimated_saved_bytes": video_estimate, "ratio": hevc_ratio,
+                         "ratio_source": hevc_source,
+                         "refusal_reason_counts": dict(report["video_refusal_reasons"].most_common())},
+        "already_hevc_bytes": hevc_bytes,
+        "android_media_bytes": media_bytes,
+        "biggest_levers": levers[:3]
+    }
+
+
+def scan(roots, *, state_dir=None, progress=None):
+    roots = [Path(root).expanduser().absolute() for root in roots]
+    report = _empty_report(roots)
+    seen = set()
+    for root_index, root in enumerate(roots):
+        label_prefix = "" if root_index == 0 else f"named/{root.name}"
+        if not root.is_dir() or root.is_symlink():
+            exc = NotADirectoryError(f"not a readable directory: {root}")
+            _unreadable(report, label_prefix or "(root)", root, exc)
+            continue
+        try:
+            with os.scandir(root) as iterator:
+                entries = sorted(iterator, key=lambda item: item.name.casefold())
+        except OSError as exc:
+            _unreadable(report, label_prefix or "(root)", root, exc)
+            continue
+        for entry in entries:
+            bucket = f"{label_prefix}/{entry.name}" if label_prefix else entry.name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                _diagnostic(report, "stat", entry.path, exc)
+                report["stat_error_count"] += 1
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if not label_prefix and entry.name.casefold() == "android":
+                    _scan_android(Path(entry.path), report, seen)
+                else:
+                    _scan_directory(Path(entry.path), bucket, report, seen)
+            elif stat.S_ISREG(info.st_mode):
+                _inspect_file(entry, label_prefix or "(root files)", info, report, seen)
+        if progress:
+            progress(roots_done=root_index + 1, roots_total=len(roots),
+                     files=report["totals"]["files"], bytes=report["totals"]["bytes"])
+
+    history = read_history(state_dir or STATE_DIR, report)
+    report["already_freed"] = {
+        "archive_shrink_bytes": history["archive_saved_bytes"],
+        "video_shrink_bytes": history["video_saved_bytes"],
+        "total_bytes": history["archive_saved_bytes"] + history["video_saved_bytes"]
+    }
+    report["journal_rows"] = {"archive_shrink": history["archive_rows"],
+                              "video_shrink": history["video_rows"]}
+    report["opportunities"] = _build_opportunities(report, history)
+    report["photo_refusal_reasons"] = dict(report["photo_refusal_reasons"].most_common())
+    report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
+    report["status"] = "partial" if report["unreadable_folders"] or report["diagnostics"] else "ok"
+    report["elapsed_seconds"] = round(time.monotonic() - report.pop("_started", time.monotonic()), 1)
+    return report
+
+
+def print_summary(report):
+    print("AMBER storage map — read-only")
+    print(f"Scanned {report['totals']['files']} files ({_human_bytes(report['totals']['bytes'])}).")
+    print("Folder | " + " | ".join(KINDS))
+    for folder, data in sorted(report["folders"].items(), key=lambda item: -item[1]["bytes"]):
+        cells = []
+        for kind in KINDS:
+            value = data["kinds"][kind]
+            cells.append(f"{value['files']}/{_human_bytes(value['bytes'])}")
+        suffix = f" | {data['unreadable']}" if data.get("unreadable") else ""
+        print(f"{folder} | " + " | ".join(cells) + suffix)
+    freed = report["already_freed"]
+    print(f"Already freed: archive/photo { _human_bytes(freed['archive_shrink_bytes']) }; "
+          f"video { _human_bytes(freed['video_shrink_bytes']) }.")
+    print("Largest remaining storage observations:")
+    for item in report["opportunities"]["biggest_levers"]:
+        print(f"- {item['name']}: {_human_bytes(item['bytes'])} — {item['detail']}.")
+    if report["unreadable_folders"]:
+        print(f"Unreadable folders: {len(report['unreadable_folders'])}; "
+              "the JSON report keeps each exact errno and error text.")
+
+
+def write_report(path, report):
+    """Publish only a complete JSON document; an interrupted write leaves no temp file."""
+    path = Path(path).expanduser().absolute()
+    payload = json.dumps(report, indent=2, sort_keys=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with temporary.open("x", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folders", nargs="*", help="additional folders to include in the scan")
+    parser.add_argument("--root", default=DEFAULT_ROOT, help=f"shared-storage root (default: {DEFAULT_ROOT})")
+    parser.add_argument("--state-dir", default=str(STATE_DIR), help="AMBER journals and job-status directory")
+    parser.add_argument("--out", default="storage-map.json", help="local full JSON report")
+    args = parser.parse_args(argv)
+    roots = [args.root, *args.folders]
+    status = job_status.JobStatus(args.state_dir, "storage_map",
+                                  "python tools/storage_map.py", "read_only")
+    try:
+        status.started()
+        report = scan(roots, state_dir=args.state_dir,
+                      progress=lambda **counts: status.progress(**counts))
+        write_report(args.out, report)
+        status.finish(report, str(Path(args.out).expanduser().absolute()))
+    except KeyboardInterrupt as exc:
+        status.crashed(exc)
+        print("Interrupted. No report was published.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        status.crashed(exc)
+        print(json.dumps({"status": "refused", "reason": f"{type(exc).__name__}: {exc}",
+                          "trace": traceback.format_exc()}, indent=2), file=sys.stderr)
+        return 2
+    print_summary(report)
+    print(f"Full local report: {Path(args.out).expanduser().absolute()}")
+    return 0 if report["status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
