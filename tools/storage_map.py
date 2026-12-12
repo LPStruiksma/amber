@@ -418,15 +418,18 @@ def _build_opportunities(report, history):
 
 
 def _validate_outputs(roots, state_dir, output):
-    """Keep report and job-status writes outside every scanned media tree."""
+    """Keep report and job-status writes outside scanned media and journal files."""
     resolved_roots = [Path(root).expanduser().resolve() for root in roots]
     for root in resolved_roots:
         if root == Path("/"):
             raise ValueError("refusing to scan the filesystem root")
+    resolved_state = Path(state_dir).expanduser().resolve()
     for label, target in (("state directory", state_dir), ("report", output)):
         resolved = Path(target).expanduser().resolve()
         if any(resolved == root or root in resolved.parents for root in resolved_roots):
             raise ValueError(f"{label} must be outside all scanned folders")
+        if label == "report" and (resolved == resolved_state or resolved_state in resolved.parents):
+            raise ValueError("report must be outside the AMBER state directory")
 
 
 def scan(roots, *, state_dir=None, progress=None):
