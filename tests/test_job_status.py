@@ -251,3 +251,92 @@ class ToolIntegrationTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StorageWeatherTest(unittest.TestCase):
+    """amber#76: forecast line from synthetic free-space samples."""
+    GB = 10**9
+    NOW = T0 + 10*86400
+
+    def rows(self, frees, *, step=86400, freed=None, noise=None):
+        out = []
+        for i, f in enumerate(frees):
+            r = dict(t=js.now_iso(T0 + i*step), free=int(f), total=256*self.GB, job='photo_batch', when='end')
+            if freed and i in freed:
+                r['amber_total_bytes'] = freed[i]
+            out.append(r)
+        return out
+
+    def test_too_few_samples_says_so(self):
+        w = js.storage_weather(self.rows([100*self.GB, 99*self.GB]), now=self.NOW)
+        self.assertFalse(w['enough_data'])
+        self.assertIn('not enough data', w['text'])
+        w = js.storage_weather(self.rows([100*self.GB, 99*self.GB, 98*self.GB], step=3600), now=self.NOW)
+        self.assertFalse(w['enough_data'])  # 3 samples but only 2 hours
+
+    def test_steady_fill(self):
+        w = js.storage_weather(self.rows([(100 - 2*i)*self.GB for i in range(6)]), now=T0 + 5*86400)
+        self.assertTrue(w['enough_data'])
+        self.assertAlmostEqual(w['rate_gb_per_day'], 2.0, places=2)
+        self.assertEqual(w['full_date'], js.time.strftime('%Y-%m-%d', js.time.gmtime(T0 + 5*86400 + 45*86400)))
+        self.assertIn('filling 2.00 GB/day', w['text'])
+        self.assertEqual(w['days_gained'], 0.0)
+
+    def test_amber_savings_excluded_and_counted(self):
+        # Phone fills 2 GB/day; on day 3 AMBER frees 4 GB (free space jumps up), journal total 4 GB.
+        frees = [100, 98, 96, 98, 96, 94]
+        frees = [f*self.GB for f in frees]
+        w = js.storage_weather(self.rows(frees, freed={3: 4*self.GB, 4: 4*self.GB}), now=T0 + 5*86400)
+        self.assertAlmostEqual(w['rate_gb_per_day'], 2.0, places=2)
+        self.assertAlmostEqual(w['freed_7d_gb'], 4.0, places=2)
+        self.assertAlmostEqual(w['days_gained'], 2.0, places=1)  # cumulative total counted once, not twice
+        self.assertIn('2.0 days gained', w['text'])
+
+    def test_noisy_series_gives_range_and_no_trend_text(self):
+        w = js.storage_weather(self.rows([x*self.GB for x in (100, 103, 99, 104, 98, 102)]), now=T0 + 5*86400)
+        self.assertTrue(w['enough_data'])
+        self.assertIn('no stable fill trend', w['text'])
+        noisy = [100, 97.5, 97, 94.5, 94.5, 90]
+        w = js.storage_weather(self.rows([x*self.GB for x in noisy]), now=T0 + 5*86400)
+        lo, hi = w['full_range']
+        self.assertLessEqual(lo, w['full_date'])
+        self.assertLessEqual(w['full_date'], hi)
+
+    def test_hook_samples_at_start_and_end_and_show_prints_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)/'state'
+            clock = Clock()
+            job = js.JobStatus(state, 'photo_batch', 'photo_batch', 'apply', clock=clock, throttle=0,
+                               disk_usage=lambda: (50*self.GB, 256*self.GB))
+            job.started()
+            clock.t += 60
+            job.finish(dict(stop_reason='complete', total_reclaimed_by_amber_bytes=3*self.GB))
+            rows = js.load_samples(state)
+            self.assertEqual([r['when'] for r in rows], ['start', 'end'])
+            self.assertEqual(rows[1]['amber_total_bytes'], 3*self.GB)
+            self.assertNotIn('path', json.dumps(rows))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                js.main(['show', '--state-dir', str(state)])
+            self.assertIn('Storage weather: not enough data yet (2 samples', out.getvalue().splitlines()[-1])
+            with contextlib.redirect_stdout(io.StringIO()):
+                js.main(['reset', '--state-dir', str(state)])
+            self.assertEqual(len(js.load_samples(state)), 2)  # reset clears stops, keeps history
+
+    def test_dry_run_counts_no_savings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = js.JobStatus(Path(tmp), 'photo_batch', 'photo_batch', 'dry_run', clock=Clock(), throttle=0,
+                               disk_usage=lambda: (1, 2))
+            job.finish(dict(stop_reason='complete', total_reclaimed_by_amber_bytes=99))
+            self.assertNotIn('amber_total_bytes', js.load_samples(tmp)[0])
+
+    def test_failing_disk_usage_never_stops_job(self):
+        def boom():
+            raise OSError('no such volume')
+        with tempfile.TemporaryDirectory() as tmp:
+            job = js.JobStatus(Path(tmp), 'photo_batch', 'photo_batch', 'apply', clock=Clock(), throttle=0, disk_usage=boom)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                job.started()
+            self.assertIn('no such volume', err.getvalue())
+            self.assertEqual(job.data['state'], 'running')
