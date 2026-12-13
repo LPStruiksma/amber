@@ -1,0 +1,409 @@
+"""AMBER autopilot (R4 first slice): shrink new photos and videos by itself while the phone charges.
+
+    python tools/autopilot.py run [--apply]        one bounded pass (default: dry run, reports what it would free)
+    python tools/autopilot.py install [--apply]    register ONE Android scheduled job (charging only, periodic)
+    python tools/autopilot.py uninstall            remove that job
+    python tools/autopilot.py status               last run, bytes freed, stop reason, next run
+
+A pass runs, in order, the existing `archive_shrink.py resave` and `video_shrink.py` on the owner's
+folders. Both are resumable through their own journals, so only new or unfinished files cost time.
+The pass stops at the time budget (default 45 min for both steps together) and as soon as the phone
+stops charging or the battery drops under the minimum (default 50%); the next scheduled pass goes on.
+
+Safety:
+  * Battery state comes from `termux-battery-status`. If it is missing or its answer cannot be read, the
+    pass REFUSES with the raw error; it never guesses that the phone is charging.
+  * `run` is a dry run unless it is given `--apply`. `install` registers a dry-run job; only
+    `install --apply` (the owner's one-time switch) writes a job script that passes `--apply`. Uninstall
+    and a plain `install` switch it off again. This tool changes no safety rule: every real replacement
+    is made by the two existing tools under their own checks and journals.
+  * A killed or stopped step is recovered by those journals at the next start (SIGINT first, SIGKILL only
+    after a grace period; the journals cover both).
+  * Every pass writes progress and its stop to the `autopilot` job in tools/job_status.py, so
+    `python tools/job_status.py check` alarms on no verified progress for 6 h or 4 refused passes.
+  * Nothing here prints or stores photo paths in the status file; the full per-step reports stay on the
+    phone in <state-dir>/autopilot/.
+
+Scheduler facts (termux-api-package scripts, checked 2026-12-13):
+  * `termux-job-scheduler --script PATH --job-id N --period-ms MS --charging true --persisted true
+    --battery-not-low true --network any` registers an Android JobScheduler job; a job with the same id
+    is overwritten; `--cancel --job-id N` removes it; `--pending` lists jobs with their constraints.
+  * Android N and later: the minimum period is 900,000 ms (15 min). The default here is 6 h.
+  * `--persisted true` keeps the job over reboots (needs Termux:API and the boot permission).
+  * `--battery-not-low` is Android's own low mark; the 50% minimum is checked by this tool as well.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+try:
+    from . import job_status
+    from . import photo_batch as pb
+except ImportError:  # run as a script: python tools/autopilot.py
+    import job_status
+    import photo_batch as pb
+
+JOB_NAME = 'autopilot'
+JOB_ID = 7101
+PERIOD_HOURS = 6
+BUDGET_MINUTES = 45
+MIN_BATTERY = 50
+POLL_SECONDS = 30
+GRACE_SECONDS = 60
+DEFAULT_FOLDERS = ('DCIM', 'Pictures', 'Download', 'Documents', 'Movies')
+TOOLS_DIR = Path(__file__).resolve().parent
+ARCHIVE_SHRINK = TOOLS_DIR/'archive_shrink.py'
+VIDEO_SHRINK = TOOLS_DIR.parent/'video_shrink.py'
+AUTOPILOT_LOCK = 'autopilot.lock'
+LAST_RUN = 'last_run.json'
+JOB_SCRIPT = 'autopilot-job.sh'
+
+
+def now_iso(t=None):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() if t is None else t))
+
+
+def state_path(state_dir):
+    return Path(state_dir) if state_dir else Path.home()/job_status.DEFAULT_STATE_DIR
+
+
+def shared_root():
+    return Path(os.environ.get('AMBER_SHARED_STORAGE') or Path.home()/'storage/shared')
+
+
+# ---------- battery ------------------------------------------------------------------
+
+def battery():
+    """{'percentage': int, 'charging': bool, 'raw': dict} from termux-battery-status, or Refused with the raw text."""
+    exe = shutil.which('termux-battery-status')
+    pb.require(exe is not None, 'battery_status_unavailable',
+               text='termux-battery-status not found on PATH (pkg install termux-api, and install the Termux:API app)',
+               path=os.environ.get('PATH', ''))
+    try:
+        proc = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise pb.Refused('battery_status_unavailable', text=f'{type(exc).__name__}: {exc}') from None
+    pb.require(proc.returncode == 0, 'battery_status_unavailable', returncode=proc.returncode,
+               stdout=proc.stdout, stderr=proc.stderr)
+    try:
+        raw = json.loads(proc.stdout)
+        percentage = raw['percentage']
+        plugged = raw['plugged']
+        if isinstance(percentage, bool) or not isinstance(percentage, (int, float)) or not isinstance(plugged, str):
+            raise TypeError(f'percentage={percentage!r} plugged={plugged!r}')
+    except (ValueError, KeyError, TypeError) as exc:
+        raise pb.Refused('battery_status_unreadable', text=f'{type(exc).__name__}: {exc}',
+                         stdout=proc.stdout, stderr=proc.stderr) from None
+    return dict(percentage=percentage, charging=plugged.upper() != 'UNPLUGGED', raw=raw)
+
+
+def stop_condition(min_battery):
+    """None when the phone may work, else (code, detail). Refused propagates (a stop that counts)."""
+    b = battery()
+    if not b['charging']:
+        return 'not_charging', dict(battery=b['raw'])
+    if b['percentage'] < min_battery:
+        return 'battery_low', dict(battery=b['raw'], minimum=min_battery)
+    return None
+
+
+# ---------- one step -------------------------------------------------------------------
+
+def step_command(name, roots, *, apply, state_dir, out):
+    if name == 'photos':
+        cmd = [sys.executable, str(ARCHIVE_SHRINK), 'resave', *map(str, roots)]
+    else:
+        cmd = [sys.executable, str(VIDEO_SHRINK), *map(str, roots)]
+    if apply:
+        cmd.append('--apply')
+    return cmd + ['--state-dir', str(state_dir), '--out', str(out)]
+
+
+def stop_child(proc, grace):
+    """SIGINT, then SIGKILL after the grace period. Journals recover either way."""
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, poll, grace, clock=time.monotonic):
+    """Run one existing tool; stop it at the deadline or when charging stops. Returns the step record."""
+    out = out_dir/f'{name}.json'
+    log = out_dir/f'{name}.log'
+    if out.exists():
+        out.unlink()
+    cmd = step_command(name, roots, apply=apply, state_dir=state_dir, out=out)
+    record = dict(step=name, command=[Path(cmd[1]).name], started_at=now_iso(), stop=None)
+    with open(log, 'wb') as fh:
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
+        while True:
+            try:
+                proc.wait(timeout=poll)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if clock() >= deadline:
+                record['stop'] = ('time_budget', {})
+            else:
+                try:
+                    cond = stop_condition(min_battery)
+                except pb.Refused as exc:
+                    cond = (str(exc), exc.detail)
+                if cond:
+                    record['stop'] = cond
+            if record['stop']:
+                stop_child(proc, grace)
+                break
+    record['returncode'] = proc.returncode
+    record['finished_at'] = now_iso()
+    record['log'] = str(log)
+    report = None
+    if out.is_file():
+        try:
+            report = json.loads(out.read_text())
+        except ValueError as exc:
+            record['report_unreadable'] = f'{type(exc).__name__}: {exc}'
+    record['report'] = str(out) if report is not None else None
+    record['counts'] = counts_of(report, apply) if report else {}
+    record['child_stop_reason'] = report.get('stop_reason') if report else None
+    if record['stop'] is None and proc.returncode not in (0, 1):
+        # The tool refused or crashed as a whole: keep its raw output (it never carries media bytes).
+        tail = Path(log).read_text(errors='replace')[-8000:] if Path(log).exists() else ''
+        record['stop'] = ('step_failed', dict(step=name, returncode=proc.returncode, output_tail=tail))
+    return record
+
+
+def counts_of(report, apply):
+    n, b = (('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes'))
+    return dict(changed=int(report.get(n, 0)), bytes=int(report.get(b, 0)),
+                already_done=int(report.get('already_done', 0)), failures=len(report.get('failures', [])))
+
+
+# ---------- run ----------------------------------------------------------------------
+
+def resolve_folders(folders):
+    """(existing, missing). Named folders must exist; the defaults may be partly absent on a phone."""
+    explicit = bool(folders)
+    names = folders or [shared_root()/n for n in DEFAULT_FOLDERS]
+    roots = [Path(n).absolute() for n in names]
+    existing = [r for r in roots if r.is_dir()]
+    missing = [str(r) for r in roots if not r.is_dir()]
+    pb.require(not (explicit and missing), 'invalid_folder', missing=missing)
+    pb.require(bool(existing), 'no_folders', missing=missing,
+               text='none of the autopilot folders exists; is shared storage set up (termux-setup-storage)?')
+    return existing, missing
+
+
+def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINUTES, min_battery=MIN_BATTERY,
+        poll=POLL_SECONDS, grace=GRACE_SECONDS, steps=('photos', 'videos'), status=None, clock=time.monotonic):
+    """One bounded pass. Returns the pass record; raises Refused for a whole-pass refusal."""
+    state = state_path(state_dir)
+    roots, missing = resolve_folders(folders)
+    out_dir = state/'autopilot'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pass_record = dict(command='autopilot', mode='apply' if apply else 'dry_run', started_at=now_iso(),
+                       budget_minutes=budget_minutes, min_battery=min_battery,
+                       folders_missing=missing, steps=[], stop_reason='complete',
+                       stop_detail={}, changed=0, bytes=0)
+    first = stop_condition(min_battery)  # Refused here is a counted refusal with the raw error
+    if first:
+        pass_record['stop_reason'], pass_record['stop_detail'] = first
+        return pass_record
+    deadline = clock() + budget_minutes*60
+    total_changed = total_bytes = 0
+    for name in steps:
+        if clock() >= deadline:
+            pass_record['stop_reason'] = 'time_budget'
+            break
+        rec = run_step(name, roots, apply=apply, state_dir=state, out_dir=out_dir, deadline=deadline,
+                       min_battery=min_battery, poll=poll, grace=grace, clock=clock)
+        pass_record['steps'].append(rec)
+        total_changed += rec['counts'].get('changed', 0)
+        total_bytes += rec['counts'].get('bytes', 0)
+        pass_record['changed'], pass_record['bytes'] = total_changed, total_bytes
+        if status is not None and rec['counts']:
+            # A step that checked files counts as progress even when it was cut short.
+            status.progress(changed=total_changed, bytes=total_bytes, step=name)
+        if rec['stop']:
+            pass_record['stop_reason'], pass_record['stop_detail'] = rec['stop'][0], rec['stop'][1]
+            break
+    pass_record['finished_at'] = now_iso()
+    return pass_record
+
+
+def lock(state):
+    import fcntl
+    state.mkdir(parents=True, exist_ok=True)
+    fd = os.open(state/AUTOPILOT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise pb.Refused('another_amber_run_active', lock=str(state/AUTOPILOT_LOCK)) from None
+    return fd
+
+
+def cmd_run(args):
+    state = state_path(args.state_dir)
+    mode = 'apply' if args.apply else 'dry_run'
+    status = job_status.JobStatus(state, JOB_NAME, 'run', mode)
+    fd = None
+    try:
+        fd = lock(state)
+        status.started()
+        record = run(apply=args.apply, folders=args.folder, state_dir=state, budget_minutes=args.budget_minutes,
+                     min_battery=args.min_battery, poll=args.poll, grace=args.grace, status=status)
+    except pb.Refused as exc:
+        status.refused(str(exc), str(exc), exc.detail)
+        print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
+        return 2
+    except Exception as exc:
+        status.crashed(exc)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+    (state/'autopilot').mkdir(parents=True, exist_ok=True)
+    record['next_run'] = 'see: python tools/autopilot.py status'
+    (state/'autopilot'/LAST_RUN).write_text(json.dumps(record, indent=1, sort_keys=True))
+    stop = record['stop_reason']
+    # not_charging/battery_low/time_budget are normal stops (state "stopped"); finish keeps the full text.
+    status.finish(dict(stop_reason=stop, **{stop: record['stop_detail']} if stop != 'complete' else {},
+                       changed=record['changed'], bytes=record['bytes']),
+                  report_file=str(state/'autopilot'/LAST_RUN))
+    verb = ('Replaced' if args.apply else 'Dry run: would replace')
+    print(f"{verb} {record['changed']} file(s), {record['bytes']/1e9:.3f} GB "
+          f"{'freed' if args.apply else 'would be freed'}; stop={stop}; "
+          f"steps={[s['step'] for s in record['steps']]}; full record: {state/'autopilot'/LAST_RUN}")
+    return 0
+
+
+# ---------- install / uninstall / status -------------------------------------------------
+
+def scheduler(args_list):
+    exe = shutil.which('termux-job-scheduler')
+    pb.require(exe is not None, 'scheduler_unavailable',
+               text='termux-job-scheduler not found on PATH (pkg install termux-api, and install the Termux:API app)',
+               path=os.environ.get('PATH', ''))
+    proc = subprocess.run([exe, *args_list], capture_output=True, text=True, timeout=60)
+    return dict(command=['termux-job-scheduler', *args_list], returncode=proc.returncode,
+                stdout=proc.stdout, stderr=proc.stderr)
+
+
+def job_script(state, *, apply, folders, budget_minutes, min_battery):
+    py = shlex_quote(sys.executable)
+    parts = [py, shlex_quote(str(Path(__file__).resolve())), 'run', '--state-dir', shlex_quote(str(state)),
+             '--budget-minutes', str(budget_minutes), '--min-battery', str(min_battery)]
+    if apply:
+        parts.append('--apply')
+    for f in folders or []:
+        parts += ['--folder', shlex_quote(str(f))]
+    return ('#!/data/data/com.termux/files/usr/bin/sh\n'
+            '# written by: python tools/autopilot.py install; removed by uninstall\n'
+            f'{" ".join(parts)} >> {shlex_quote(str(state/"autopilot"/"job.log"))} 2>&1\n')
+
+
+def shlex_quote(s):
+    import shlex
+    return shlex.quote(s)
+
+
+def cmd_install(args):
+    state = state_path(args.state_dir)
+    try:
+        script = state/'autopilot'/JOB_SCRIPT
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(job_script(state, apply=args.apply, folders=args.folder,
+                                     budget_minutes=args.budget_minutes, min_battery=args.min_battery))
+        script.chmod(0o700)
+        period_ms = int(args.period_hours*3600*1000)
+        res = scheduler(['--script', str(script), '--job-id', str(JOB_ID), '--period-ms', str(period_ms),
+                         '--charging', 'true', '--persisted', 'true', '--battery-not-low', 'true',
+                         '--network', 'any'])
+    except pb.Refused as exc:
+        print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
+        return 2
+    mode = 'apply' if args.apply else 'dry_run'
+    (state/'autopilot'/'install.json').write_text(json.dumps(
+        dict(installed_at=now_iso(), mode=mode, job_id=JOB_ID, period_hours=args.period_hours, scheduler=res),
+        indent=1, sort_keys=True))
+    print(json.dumps(dict(installed=res['returncode'] == 0, mode=mode, job_id=JOB_ID,
+                          period_hours=args.period_hours, scheduler=res, script=str(script)), indent=1, sort_keys=True))
+    if mode == 'dry_run':
+        print('Dry-run job: it only reports what it would free. Real replacement needs the owner\'s one switch: '
+              'python tools/autopilot.py install --apply', file=sys.stderr)
+    return 0 if res['returncode'] == 0 else 3
+
+
+def cmd_uninstall(args):
+    state = state_path(args.state_dir)
+    try:
+        res = scheduler(['--cancel', '--job-id', str(JOB_ID)])
+    except pb.Refused as exc:
+        print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
+        return 2
+    for name in (JOB_SCRIPT, 'install.json'):
+        (state/'autopilot'/name).unlink(missing_ok=True)
+    print(json.dumps(dict(uninstalled=res['returncode'] == 0, job_id=JOB_ID, scheduler=res), indent=1, sort_keys=True))
+    return 0 if res['returncode'] == 0 else 3
+
+
+def cmd_status(args):
+    state = state_path(args.state_dir)
+    out = dict(job_id=JOB_ID)
+    install = job_status.JobStatus.read(state/'autopilot'/'install.json')
+    out['installed'] = install
+    if install:
+        next_t = None
+        last = job_status.JobStatus.read(state/'autopilot'/LAST_RUN) or {}
+        base = last.get('started_at') or install['installed_at']
+        try:
+            next_t = now_iso(job_status.parse_iso(base) + install['period_hours']*3600)
+        except (ValueError, KeyError):
+            pass
+        out['next_run_at_earliest'] = next_t
+        out['next_run_note'] = ('Android decides the exact time; it runs only while charging, about every '
+                                f"{install['period_hours']} h")
+    last = job_status.JobStatus.read(state/'autopilot'/LAST_RUN)
+    out['last_run'] = None if not last else dict(
+        started_at=last.get('started_at'), mode=last.get('mode'), changed=last.get('changed'),
+        bytes_freed=last.get('bytes'), stop_reason=last.get('stop_reason'), stop_detail=last.get('stop_detail'),
+        steps=[dict(step=s['step'], returncode=s.get('returncode'), counts=s.get('counts')) for s in last.get('steps', [])])
+    out['job_status'] = job_status.JobStatus.read(job_status.status_dir(state)/f'{JOB_NAME}.json')
+    try:
+        out['scheduler_pending'] = scheduler(['--pending'])
+    except pb.Refused as exc:
+        out['scheduler_pending'] = dict(refused=str(exc), **exc.detail)
+    print(json.dumps(out, indent=1, sort_keys=True))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=('run', 'install', 'uninstall', 'status'))
+    parser.add_argument('--apply', action='store_true', help='really replace files (default: dry run)')
+    parser.add_argument('--folder', action='append', help='folder to shrink (repeatable; default: DCIM Pictures '
+                        'Download Documents Movies under ~/storage/shared)')
+    parser.add_argument('--state-dir', help='journals, locks and status (default ~/.local/share/amber)')
+    parser.add_argument('--budget-minutes', type=float, default=BUDGET_MINUTES)
+    parser.add_argument('--min-battery', type=int, default=MIN_BATTERY)
+    parser.add_argument('--period-hours', type=float, default=PERIOD_HOURS)
+    parser.add_argument('--poll', type=float, default=POLL_SECONDS, help=argparse.SUPPRESS)
+    parser.add_argument('--grace', type=float, default=GRACE_SECONDS, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    return dict(run=cmd_run, install=cmd_install, uninstall=cmd_uninstall, status=cmd_status)[args.command](args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

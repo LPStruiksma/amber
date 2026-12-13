@@ -15,6 +15,7 @@ Restore validated legacy JPEG/PNG/GIF/video behavior, add lossless-first and cal
 
 ## R4 — Autonomous optimizer (V11)
 Persistent queue, charging/thermal/free-space policies, reboot recovery, Gallery integration, seven-day device trial. Manual mode remains available. M4 core completion.
+*Status 2026-12-13:* first slice is `tools/autopilot.py` (amber#71): charging and 50% battery gate, 45 min budget, dry-run job by default, `install --apply` as the owner's switch. Queue, thermal policy, reboot recovery check, Gallery integration and the seven-day device trial are still open.
 
 ## R5 — Intelligence and optional native (V12/V13)
 Dashboard, forecasts, duplicate review without automatic deletion; native/ATLAS only if measurable advantage and independent gates.
