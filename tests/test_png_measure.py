@@ -124,6 +124,30 @@ class PngMeasureTests(unittest.TestCase):
         self.assertIn('kill line', p.stdout)
         self.assertNotIn('rgb.png', p.stdout)  # no file names in the printed summary
 
+    def test_out_never_overwrites_existing_file(self):
+        victim = self.root / 'rgb.png'
+        original = victim.read_bytes()
+        p = subprocess.run([sys.executable, TOOL, str(self.root), '--format', 'webp', '--out', str(victim)],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('already exists', p.stderr)
+        self.assertEqual(victim.read_bytes(), original)
+
+    def test_estimate_counts_refused_bytes_in_denominator(self):
+        # One eligible PNG plus a large refused 16-bit PNG: the estimate must not scale the saving up.
+        root = self.root.parent / 'mixed'
+        root.mkdir()
+        (root / 'ok.png').write_bytes(self.files['rgb.png'])
+        (root / '16.png').write_bytes(self.files['16bit.png'] + b'\0' * 3_000_000)  # refused by IHDR depth
+        r = m.measure([root], formats=('webp',))
+        w = r['formats']['webp']
+        self.assertEqual(r['extrapolation_factor'], 1.0)  # full census
+        self.assertEqual(w['estimated_all_saved_bytes'], w['saved_bytes'])
+        self.assertFalse(w['clears_kill_line'])
+        # sampling: the factor is total bytes over all sampled bytes, refused included
+        r = m.measure([root], formats=('webp',), sample=1)
+        self.assertEqual(r['extrapolation_factor'], round(r['png_bytes'] / r['sampled_bytes'], 3))
+
 
 PNG_BROKEN = m.PNG_MAGIC + b'\0\0\0\rIHDR' + b'\0' * 30
 

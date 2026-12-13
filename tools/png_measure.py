@@ -14,7 +14,7 @@ Refused up front, with the exact text in the JSON report: animated images, 16-bi
 
 The kill line of the unit: under 1 GB saved, or the result cannot open in Samsung Gallery.
 The summary prints the estimate against it. The printed summary has no file names; the
-JSON file (--out, kept on the phone) has every refusal and error with its full text.
+JSON file (--out, kept on the phone; never overwrites an existing file) has every refusal and error with its full text.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -196,7 +196,9 @@ def measure(roots, *, sample=0, gif=False, formats=FORMATS, progress=None):
                     continue
                 # A bigger candidate is never taken: the file stays a PNG.
                 s['new_bytes'] += min(new, size)
-    scale = total_found_bytes / measured_bytes if measured_bytes else 0
+    # Extrapolate from every sampled byte (refused and unreadable files included): a full census gives 1.0.
+    sampled_bytes = sum(size for _, size in chosen)
+    scale = total_found_bytes / sampled_bytes if sampled_bytes else 0
     formats_out = {}
     for f, s in stats.items():
         saved = s['source_bytes'] - s['new_bytes']
@@ -209,7 +211,7 @@ def measure(roots, *, sample=0, gif=False, formats=FORMATS, progress=None):
     return dict(
         roots=[str(r) for r in roots], seconds=round(time.monotonic() - started, 1),
         all_files_bytes=all_bytes, png_files=total_files, png_bytes=total_found_bytes,
-        png_gb=round(total_found_bytes / 1e9, 3), sampled=len(chosen), measured_bytes=measured_bytes,
+        png_gb=round(total_found_bytes / 1e9, 3), sampled=len(chosen), sampled_bytes=sampled_bytes, measured_bytes=measured_bytes,
         extrapolation_factor=round(scale, 3), aliased_skipped=aliased, not_regular_skipped=skipped_not_regular,
         source_refused=dict(refused_files), formats=formats_out, jxl_note=jxl_note,
         kill_line_bytes=KILL_LINE_BYTES, refusals=refusal_log, errors=errors,
@@ -244,7 +246,14 @@ def main(argv=None):
     Image.MAX_IMAGE_PIXELS = None
     report = measure(args.folder, sample=args.sample, gif=args.gif,
                      formats=tuple(args.format or FORMATS), progress=sys.stderr)
-    Path(args.out).write_text(json.dumps(report, indent=1, sort_keys=True))
+    # Exclusive create: --out can never overwrite an existing file, so a typo cannot destroy media.
+    try:
+        with open(args.out, 'x') as stream:
+            stream.write(json.dumps(report, indent=1, sort_keys=True))
+    except FileExistsError:
+        print(f'Refused: --out {args.out} already exists; the report was not written. Choose a new file name.', file=sys.stderr)
+        print(summary(report))
+        return 2
     print(summary(report))
     return 0
 
