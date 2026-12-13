@@ -176,7 +176,29 @@ class FakeSteps(Base):
         rec = self.run_pass(budget_minutes=0.02)
         self.assertLess(time.monotonic() - t0, 30)
         self.assertEqual(rec['stop_reason'], 'time_budget')
-        self.assertEqual([s['step'] for s in rec['steps']], ['photos'])
+        # Photos use only their share of the budget, so videos always get a turn.
+        self.assertEqual([s['step'] for s in rec['steps']], ['photos', 'videos'])
+        self.assertEqual(rec['steps'][0]['stop'][0], 'step_budget')
+        self.assertEqual(rec['steps'][1]['stop'][0], 'time_budget')
+
+    def test_a_tool_that_leaves_no_report_still_gives_counts_from_its_job_status(self):
+        silent = self.root/'silent.py'
+        silent.write_text(textwrap.dedent(f'''
+            import sys, time
+            sys.path.insert(0, {str(Path(ap.__file__).parent)!r})
+            import job_status as js
+            st = js.JobStatus({str(self.state)!r}, 'archive_shrink_resave', 'resave', 'dry_run', throttle=0)
+            st.started()
+            st.progress(would_replace=7, would_reclaim_bytes=12345, already_done=1)
+            time.sleep(120)
+        '''))
+        with mock.patch.object(ap, 'ARCHIVE_SHRINK', silent):
+            rec = self.run_pass(budget_minutes=0.1, grace=0.5, steps=('photos',))
+        step = rec['steps'][0]
+        self.assertEqual((step['counts']['changed'], step['counts']['bytes']), (7, 12345))
+        self.assertIn('job status', step['counts_from'])
+        self.assertIn('returncode', step['report_missing'])
+        self.assertEqual(rec['changed'], 7)
 
     def test_a_child_that_ignores_sigint_is_killed_after_the_grace_period(self):
         stubborn = self.root/'stubborn.py'

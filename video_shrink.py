@@ -22,6 +22,7 @@ from tools import photo_batch as pb
 from tools import video_preview as vp
 
 JOURNAL = "video_shrink.jsonl"
+DRYRUN_CACHE = "video_dryrun_measured.jsonl"  # dry-run only; a dry run never writes the apply journal
 MIN_BYTES = 20 * 1000 * 1000
 MIN_SAVING = .25
 MIN_FREE = 256 * vp.MIB
@@ -53,6 +54,33 @@ def binding(path):
         if attempt == pb.BINDING_ATTEMPTS:
             raise pb.Refused("video_changed_during_hash", **mismatch)
         time.sleep(0.2 * 2 ** (attempt - 1))
+
+
+def load_dryrun_cache(path, min_saving):
+    """{video path: row} measured by earlier dry runs with the same saving rule. A torn last line is ignored."""
+    rows = {}
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("min_saving") == min_saving:
+            rows[row["path"]] = row
+    return rows
+
+
+def remember_dryrun(path, row):
+    """Never stops the run: a video whose row was not written is simply measured again next time."""
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as stream:
+            stream.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        print(f"dry-run cache write failed (run goes on): {traceback.format_exc()}", file=sys.stderr)
 
 
 def candidate_for(path):
@@ -240,11 +268,11 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
     pb.BINDING_RETRIES.clear()
     report = dict(mode="apply" if apply else "dry_run", roots=list(map(str, roots)),
                   scanned=0, eligible=0, attempted=0, replaced=0, would_replace=0,
-                  reclaimed_bytes=0, would_reclaim_bytes=0, already_done=0,
+                  reclaimed_bytes=0, would_reclaim_bytes=0, already_done=0, already_measured=0,
                   reasons={}, failures=[], recovered=[], pending_recovery_elsewhere=[],
                   videos=[], stop_reason="complete")
     reasons, walk_errors = Counter(), []
-    with pb.run_lock(state_dir):
+    with pb.run_lock(state_dir), pb.StopOnSigint() as stop:
         unreadable = pb.check_old_optimizer(Path.home())
         report["unreadable_processes_during_optimizer_check"] = unreadable
         journal = pb.Journal(state_dir / JOURNAL, read_only=not apply)
@@ -253,7 +281,12 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
         else:
             report["pending_recovery"] = [p for p, r in journal.rows.items()
                                           if r["state"] in ("preparing", "prepared")]
+        cache_path = state_dir / DRYRUN_CACHE
+        cache = {} if apply else load_dryrun_cache(cache_path, min_saving)
         for source in scan_paths(roots, walk_errors):
+            if stop.requested:
+                report["stop_reason"] = "interrupted"
+                break
             if limit and report["attempted"] >= limit:
                 report["stop_reason"] = "limit"
                 break
@@ -272,6 +305,20 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                     reasons[why] += 1
                     continue
                 report["eligible"] += 1
+                hit = cache.get(str(source))
+                if hit and hit["stat"] == list(pb.fields(info)[:5]):
+                    # Measured by an earlier dry run and unchanged since: carry its result, no encode.
+                    report["already_measured"] += 1
+                    if hit["reason"] == "verified":
+                        report["would_replace"] += 1
+                        report["would_reclaim_bytes"] += hit["saved_bytes"]
+                        outcome = "would_replace"
+                    else:
+                        reasons[hit["reason"]] += 1
+                        outcome = hit["reason"]
+                    report["videos"].append(dict(path=str(source), outcome=outcome,
+                                                 details=dict(cached=True, **hit)))
+                    continue
                 before = binding(source)
                 free = shutil.disk_usage(source.parent).free
                 required = min_free + 2 * info.st_size
@@ -305,6 +352,9 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                                             timeout, min_saving, None)
                     pb.require(binding(source) == before, "source_changed_during_preview",
                                source=str(source))
+                    remember_dryrun(cache_path, dict(
+                        path=str(source), stat=list(pb.fields(info)[:5]), reason=result["reason"],
+                        saved_bytes=result.get("saved_bytes", 0), min_saving=min_saving))
                     if result["reason"] == "verified":
                         saved = result["saved_bytes"]
                         report["would_replace"] += 1
@@ -364,6 +414,7 @@ def main(argv=None):
           f"{report[count]} video(s), {report[key]/1e9:.3f} GB "
           f"{'freed' if args.apply else 'would be freed'}; "
           f"{report['already_done']} previously completed; "
+          f"{report['already_measured']} carried from earlier dry runs; "
           f"stop={report['stop_reason']}; full report: {args.out}")
     return 0 if not report["failures"] else 1
 

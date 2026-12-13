@@ -2,12 +2,14 @@
 import io
 import json
 import os
+import signal
 import struct
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from PIL import Image, JpegImagePlugin
 
@@ -247,6 +249,86 @@ class ResaveTests(Base):
         self.assertIn('Dry run', p.stdout)
         report = json.loads((self.root/'report.json').read_text())
         self.assertEqual((report['checked'], report['stop_reason']), (1, 'limit'))
+
+
+class DryRunResumeTests(Base):
+    """A pass cut short by SIGINT keeps its report, and the next dry run goes on past what was measured."""
+
+    def setUp(self):
+        super().setUp()
+        self.photos = [self.write(f'a/p{i}.jpg', jpeg(i)) for i in range(1, 6)]
+
+    def interrupt_after(self, n):
+        real, calls = s.resave, []
+
+        def wrapper(*args, **kw):
+            result = real(*args, **kw)
+            calls.append(1)
+            if len(calls) == n:
+                os.kill(os.getpid(), signal.SIGINT)
+            return result
+        return mock.patch.object(s, 'resave', wrapper)
+
+    def test_sigint_ends_as_a_report_with_the_counts_and_the_next_dry_run_resumes(self):
+        before = {p: p.read_bytes() for p in self.photos}
+        with self.interrupt_after(2):
+            first = self.resave([self.root/'a'])
+        self.assertEqual((first['stop_reason'], first['checked'], first['would_replace']), ('interrupted', 2, 2))
+        self.assertGreater(first['would_reclaim_bytes'], 0)
+        second = self.resave([self.root/'a'])
+        self.assertEqual((second['stop_reason'], second['already_measured'], second['checked']), ('complete', 2, 3))
+        self.assertEqual(second['would_replace'], 5)
+        self.assertGreater(second['would_reclaim_bytes'], first['would_reclaim_bytes'])
+        third = self.resave([self.root/'a'])
+        self.assertEqual((third['already_measured'], third['checked']), (5, 0))
+        self.assertEqual(third['would_reclaim_bytes'], second['would_reclaim_bytes'])
+        self.assertEqual({p: p.read_bytes() for p in self.photos}, before)
+        self.assertFalse((self.state/s.JOURNAL).exists())  # a dry run never writes the apply journal
+
+    def test_a_changed_photo_is_measured_again(self):
+        self.resave([self.root/'a'])
+        self.photos[0].write_bytes(jpeg(40))
+        again = self.resave([self.root/'a'])
+        self.assertEqual((again['already_measured'], again['checked']), (4, 1))
+
+    def test_a_torn_cache_line_is_ignored(self):
+        self.resave([self.root/'a'])
+        cache = self.state/s.DRYRUN_CACHE
+        cache.write_text(cache.read_text() + '{"path": "tor')
+        self.assertEqual(self.resave([self.root/'a'])['already_measured'], 5)
+
+    def test_sigint_in_apply_mode_stops_between_files_and_keeps_the_journal_consistent(self):
+        with self.interrupt_after(2):
+            first = self.resave([self.root/'a'], apply=True)
+        self.assertEqual((first['stop_reason'], first['replaced']), ('interrupted', 2))  # the file in flight finishes
+        second = self.resave([self.root/'a'], apply=True)
+        self.assertEqual((second['stop_reason'], second['already_done']), ('complete', 2))
+        self.assertEqual(second['replaced'], 3)
+
+    def test_cli_sigint_writes_the_report_file_and_exits_clean(self):
+        script = self.root/'run.py'
+        script.write_text(f"""
+import os, signal, sys
+sys.path.insert(0, {str(Path(TOOL).parent)!r})
+import archive_shrink as s
+real = s.resave
+calls = []
+def wrapper(*a, **k):
+    r = real(*a, **k)
+    calls.append(1)
+    if len(calls) == 1:
+        os.kill(os.getpid(), signal.SIGINT)
+    return r
+s.resave = wrapper
+sys.exit(s.main(['resave', {str(self.root/'a')!r}, '--state-dir', {str(self.state)!r}, '--out', {str(self.root/'report.json')!r}]))
+""")
+        p = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, HOME=str(self.home)), cwd=self.root)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        report = json.loads((self.root/'report.json').read_text())
+        self.assertEqual((report['stop_reason'], report['would_replace']), ('interrupted', 1))
+        status = json.loads((self.state/'status'/'archive_shrink_resave.json').read_text())
+        self.assertEqual(status['stop']['code'], 'interrupted')
 
 
 class AndroidStorageTests(Base):
