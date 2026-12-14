@@ -128,6 +128,33 @@ class JndTests(unittest.TestCase):
         self.assertEqual(r['sample_photos'], 3)
         self.assertTrue(any(e['stage'] == 'measure' and 'broken.jpg' in e['path'] for e in r['errors']))
 
+    def test_uniform_sample_is_repeatable_and_covers_later_population(self):
+        population = list(range(999))
+        picked = j.select_sample(population, 500)
+        self.assertEqual(len(set(picked)), 500)
+        self.assertEqual(picked, j.select_sample(population, 500))
+        self.assertGreater(max(picked), 900)
+        self.assertEqual(j.select_sample(population, 0), population)
+        self.assertEqual(j.select_sample(population, 1000), population)
+
+    def test_report_never_overwrites_existing_file_or_symlink(self):
+        original = self.photos / 'flat.jpg'
+        journal = self.state / 'archive_journal.jsonl'
+        journal.write_text('')
+        alias = self.root / 'alias.json'
+        alias.symlink_to(original)
+        dangling = self.root / 'dangling.json'
+        dangling.symlink_to(self.root / 'missing')
+        before = original.read_bytes(), journal.read_bytes()
+        for out in (original, journal, alias, dangling):
+            proc = subprocess.run([sys.executable, TOOL, str(self.photos),
+                                   '--state-dir', str(self.state), '--out', str(out)],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('FileExistsError', proc.stderr)
+        self.assertEqual(before, (original.read_bytes(), journal.read_bytes()))
+        self.assertFalse((self.root / 'missing').exists())
+
     def test_kill_criterion_flag(self):
         for p in self.photos.iterdir():
             p.unlink()
