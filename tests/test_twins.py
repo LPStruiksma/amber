@@ -148,9 +148,57 @@ class TwinsTests(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertFalse((self.cam / 'r.json').exists())
 
+    def test_out_cannot_overwrite_media_by_alias_traversal_or_existing_file(self):
+        link = self.root / 'alias'
+        link.symlink_to(self.cam)
+        victim = self.ig / 'a_ig.jpg'
+        before = tree_hash(self.root / 'Camera'), victim.read_bytes()
+        for out in (link / 'new.json',                       # symlink alias of a scanned folder
+                    self.cam / '..' / 'Camera' / 'new.json',   # parent traversal
+                    victim,                                    # existing media outside Camera
+                    self.root / 'alias' / 'a.jpg'):            # existing media through the alias
+            done = subprocess.run([sys.executable, TOOL, str(self.cam), str(self.wa), '--out', str(out)],
+                                  capture_output=True, text=True, cwd=str(Path(TOOL).parent))
+            self.assertEqual(done.returncode, 2, (out, done.stdout, done.stderr))
+        self.assertEqual(before, (tree_hash(self.cam), victim.read_bytes()))
+        self.assertFalse((self.cam / 'new.json').exists())
+
+    def test_chain_is_not_counted_unless_final_pair_verifies(self):
+        # A (camera, 2024:05:01) > B (mid size, no EXIF) > C (small, EXIF 2024:05:09). A-B and B-C pass
+        # on their own; A-C has conflicting capture times, so C must not be reported against A.
+        d = self.root / 'chain'
+        base = scene(21)
+        save(base, d / 'A' / 'a.jpg', 95)
+        save(base.resize((480, 360)), d / 'B' / 'b.jpg', 80, exif=False)
+        out = io.BytesIO()
+        e = Image.Exif()
+        e[271] = 'SyntheticCam'
+        e.get_ifd(0x8769)[36867] = '2024:05:09 09:09:09'
+        base.resize((240, 180)).save(out, format='JPEG', quality=60, exif=e)
+        (d / 'C').mkdir()
+        (d / 'C' / 'c.jpg').write_bytes(out.getvalue())
+        r = twins.measure([str(d / 'A'), str(d / 'B'), str(d / 'C')])
+        worse = {Path(p['worse']).name: Path(p['keeper']).name for p in r['pairs']}
+        self.assertEqual(worse, {'b.jpg': 'a.jpg'})        # c.jpg is not counted against a.jpg
+        self.assertEqual(r['pair_counts']['dropped_chain_not_verified'], 1)
+        self.assertNotIn('c.jpg', {Path(p['keeper']).name for p in r['pairs']} | set(worse))
+
+    def test_chain_with_consistent_endpoints_reports_final_keeper(self):
+        d = self.root / 'chain2'
+        base = scene(22)
+        save(base, d / 'A' / 'a.jpg', 95)
+        save(base.resize((480, 360)), d / 'B' / 'b.jpg', 80, exif=False)
+        save(base.resize((240, 180)), d / 'C' / 'c.jpg', 60, exif=False)
+        r = twins.measure([str(d / 'A'), str(d / 'B'), str(d / 'C')])
+        worse = {Path(p['worse']).name: Path(p['keeper']).name for p in r['pairs']}
+        self.assertEqual(worse, {'b.jpg': 'a.jpg', 'c.jpg': 'a.jpg'})
+        for p in r['pairs']:
+            self.assertIn(p['confidence'], ('high', 'medium'))
+
     def test_media_is_only_ever_opened_for_reading(self):
         source = Path(TOOL).read_text()
-        self.assertEqual(source.count('write_text'), 1)  # the report, nothing else
+        self.assertEqual(source.count("open(out, 'x')"), 1)  # the report, exclusive create, nothing else
+        self.assertNotIn('write_text', source)
         for word in ('os.remove', 'unlink', 'os.rename', 'shutil', "'wb'", "'ab'", "'r+b'"):
             self.assertNotIn(word, source)
 

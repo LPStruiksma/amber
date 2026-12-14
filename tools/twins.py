@@ -4,7 +4,8 @@ different quality, e.g. an Instagram or WhatsApp copy next to the camera origina
     python tools/twins.py <folder> [<folder> ...] [--out twins-report.json]
 
 Nothing is changed or removed. Media files are opened for reading only; the single file
-written is the JSON report (refused when it would land inside a scanned folder).
+written is a NEW JSON report (exclusive create; refused when --out exists or, after
+resolving symlinks and '..', lies inside a scanned folder).
 
 How a pair is found and judged:
 1. Every JPEG/PNG/WebP gets a 64-bit perceptual hash (dHash, 9x8 grey, EXIF orientation
@@ -23,7 +24,9 @@ How a pair is found and judged:
    side) and compared by SSIM (8x8 blocks, grey) and PSNR. SSIM below SSIM_REJECT drops the pair.
 5. Confidence: high = SSIM >= 0.92, hash distance <= 4 and (equal capture times or two
    or more pieces of evidence); medium = SSIM >= 0.85; low = SSIM >= 0.75.
-A file that is worse than several others is counted once, against the best keeper.
+A file that is worse than several others is counted once, against the best keeper. When that
+keeper is itself worse than a third photo, the final pair is re-verified with every gate above;
+if it fails the worse copy is not counted (dropped_chain_not_verified).
 
 Not found: crops (different aspect ratio), photos edited beyond recompression, HEIC/RAW.
 Kill criterion of the idea: under 2 GB of worse copies at high+medium confidence.
@@ -227,45 +230,62 @@ def measure(roots, *, same_folder=False, progress=None):
                 print(f'... hashed {len(photos)} photos', file=progress, flush=True)
 
     counts = Counter()
-    best = {}  # worse photo index -> pair record with the highest-ranked keeper
-    for n, (a, b, dist) in enumerate(candidates(photos, same_folder), 1):
-        pa, pb = photos[a], photos[b]
-        counts['candidates'] += 1
+
+    def evaluate(pa, pb, dist):
+        """Every gate on one pair, using only that pair's own evidence. Returns a record or None."""
         if pa.taken and pb.taken and pa.taken != pb.taken:
             counts['rejected_capture_time_differs'] += 1
-            continue
+            return None
         if abs(pa.w / pa.h - pb.w / pb.h) > ASPECT_TOLERANCE * (pa.w / pa.h):
             counts['rejected_aspect_differs'] += 1
-            continue
+            return None
         verdict = judge(pa, pb)
         if verdict is None:
             counts['no_quality_difference'] += 1
-            continue
+            return None
         better, worse, evidence = verdict
         try:
             ssim, psnr = compare(better.path, worse.path, (worse.w, worse.h))
         except Exception as exc:
             errors.append(dict(stage='compare', path=worse.path, error=f'{type(exc).__name__}: {exc}',
                                trace=traceback.format_exc()))
-            continue
+            return None
         level = confidence(ssim, dist, bool(pa.taken and pa.taken == pb.taken), evidence)
         if level is None:
             counts['rejected_not_visually_same'] += 1
-            continue
-        record = dict(better=better, worse=worse, evidence=evidence, ssim=ssim, psnr=psnr,
-                      hash_distance=dist, confidence=level)
-        old = best.get(id(worse))
-        if old is None or rank(better) > rank(old['better']):
-            best[id(worse)] = record
+            return None
+        return dict(better=better, worse=worse, keeper=better, evidence=evidence, ssim=ssim, psnr=psnr,
+                    hash_distance=dist, confidence=level)
+
+    best = {}  # id(worse photo) -> directly verified record with the highest-ranked keeper
+    for n, (a, b, dist) in enumerate(candidates(photos, same_folder), 1):
+        counts['candidates'] += 1
+        record = evaluate(photos[a], photos[b], dist)
+        if record is not None:
+            old = best.get(id(record['worse']))
+            if old is None or rank(record['better']) > rank(old['better']):
+                best[id(record['worse'])] = record
         if progress and n % 500 == 0:
             print(f'... judged {n} candidate pairs', file=progress, flush=True)
 
-    # A keeper that is itself worse than another photo is followed up to the final keeper.
-    for rec in best.values():
-        top = rec['better']
+    # Similarity is not transitive. A keeper that is itself worse than another photo is
+    # replaced by that photo only after the final pair passes every gate on its own; a
+    # worse copy whose final keeper does not verify is not counted (it would be removable
+    # only if its direct keeper stays, and that keeper is itself marked for removal).
+    for key, rec in list(best.items()):
+        w, top = rec['worse'], rec['better']
         while id(top) in best and rank(best[id(top)]['better']) > rank(top):
             top = best[id(top)]['better']
-        rec['keeper'] = top
+        if top is not rec['better']:
+            dist = bin(w.hash ^ top.hash).count('1')
+            direct = None
+            if dist <= HASH_MAX and (same_folder or os.path.dirname(w.path) != os.path.dirname(top.path)):
+                direct = evaluate(w, top, dist)
+            if direct is None or direct['worse'] is not w:
+                counts['dropped_chain_not_verified'] += 1
+                del best[key]
+                continue
+            best[key] = direct
     buckets = {k: dict(photos=0, bytes=0) for k in ('high', 'medium', 'low')}
     per_root = defaultdict(lambda: dict(photos=0, bytes=0))
     pairs = []
@@ -321,16 +341,25 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('folder', nargs='+', help='photo folders to compare against each other')
     parser.add_argument('--same-folder', action='store_true', help='also pair photos in the same folder')
-    parser.add_argument('--out', default='twins-report.json', help='full JSON report incl. review list (kept locally)')
+    parser.add_argument('--out', default='twins-report.json', help='NEW file for the full JSON report incl. review list (must not exist)')
     args = parser.parse_args(argv)
-    out = Path(args.out).absolute()
+    # Resolve symlinks and '..' so an alias of a scanned folder cannot hide the report path.
+    out = Path(args.out).resolve()
     for root in args.folder:
-        if Path(root).absolute() in (out, *out.parents):
+        if Path(root).resolve() in (out, *out.parents):
             print(f'Refusing: --out {out} is inside scanned folder {root}', file=sys.stderr)
             return 2
+    if os.path.lexists(args.out):
+        print(f'Refusing: --out {out} already exists; the report is only written to a new file', file=sys.stderr)
+        return 2
     Image.MAX_IMAGE_PIXELS = None
     report = measure(args.folder, same_folder=args.same_folder, progress=sys.stderr)
-    out.write_text(json.dumps(report, indent=1, sort_keys=True))
+    try:
+        with open(out, 'x') as stream:  # exclusive create: never truncates or follows onto an existing file
+            json.dump(report, stream, indent=1, sort_keys=True)
+    except FileExistsError:
+        print(f'Refusing: --out {out} appeared during the scan; not overwriting', file=sys.stderr)
+        return 2
     print(summary(report))
     return 0
 
