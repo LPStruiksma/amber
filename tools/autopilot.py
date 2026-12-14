@@ -54,6 +54,7 @@ JOB_NAME = 'autopilot'
 JOB_ID = 7101
 PERIOD_HOURS = 6
 BUDGET_MINUTES = 45
+FIRST_STEP_SHARE = 0.6  # photos may use at most this part of the time left, so videos always get a turn
 MIN_BATTERY = 50
 POLL_SECONDS = 30
 GRACE_SECONDS = 60
@@ -61,6 +62,7 @@ DEFAULT_FOLDERS = ('DCIM', 'Pictures', 'Download', 'Documents', 'Movies')
 TOOLS_DIR = Path(__file__).resolve().parent
 ARCHIVE_SHRINK = TOOLS_DIR/'archive_shrink.py'
 VIDEO_SHRINK = TOOLS_DIR.parent/'video_shrink.py'
+STEP_JOBS = dict(photos='archive_shrink_resave', videos='video_shrink')
 AUTOPILOT_LOCK = 'autopilot.lock'
 LAST_RUN = 'last_run.json'
 JOB_SCRIPT = 'autopilot-job.sh'
@@ -137,8 +139,13 @@ def stop_child(proc, grace):
             proc.wait()
 
 
-def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, poll, grace, clock=time.monotonic):
-    """Run one existing tool; stop it at the deadline or when charging stops. Returns the step record."""
+def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, poll, grace, clock=time.monotonic,
+             final_deadline=None):
+    """Run one existing tool; stop it at its deadline or when charging stops. Returns the step record.
+
+    Reaching `deadline` before `final_deadline` is a step_budget stop (the next step still runs);
+    reaching the final one is the pass's time_budget."""
+    final_deadline = deadline if final_deadline is None else final_deadline
     out = out_dir/f'{name}.json'
     log = out_dir/f'{name}.log'
     if out.exists():
@@ -154,7 +161,7 @@ def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, p
             except subprocess.TimeoutExpired:
                 pass
             if clock() >= deadline:
-                record['stop'] = ('time_budget', {})
+                record['stop'] = ('time_budget' if clock() >= final_deadline else 'step_budget', {})
             else:
                 try:
                     cond = stop_condition(min_battery)
@@ -176,6 +183,13 @@ def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, p
             record['report_unreadable'] = f'{type(exc).__name__}: {exc}'
     record['report'] = str(out) if report is not None else None
     record['counts'] = counts_of(report, apply) if report else {}
+    if report is None:
+        # The tool left no report (killed, or crashed before writing it): keep what its own job status holds.
+        fallback = job_status.JobStatus.read(job_status.status_dir(state_dir)/f'{STEP_JOBS[name]}.json') or {}
+        last = fallback.get('last_progress') or {}
+        record['counts'] = counts_of(last, apply) if last else {}
+        record['counts_from'] = 'tool job status (no report file)' if last else 'none: no report and no job status'
+        record['report_missing'] = dict(returncode=proc.returncode, job_status_state=fallback.get('state'))
     record['child_stop_reason'] = report.get('stop_reason') if report else None
     if record['stop'] is None and proc.returncode not in (0, 1):
         # The tool refused or crashed as a whole: keep its raw output (it never carries media bytes).
@@ -186,8 +200,11 @@ def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, p
 
 def counts_of(report, apply):
     n, b = (('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes'))
+    failures = report.get('failures', [])
     return dict(changed=int(report.get(n, 0)), bytes=int(report.get(b, 0)),
-                already_done=int(report.get('already_done', 0)), failures=len(report.get('failures', [])))
+                already_done=int(report.get('already_done', 0)),
+                carried_from_earlier_dry_runs=int(report.get('already_measured', 0)),
+                failures=len(failures) if isinstance(failures, list) else int(failures))
 
 
 # ---------- run ----------------------------------------------------------------------
@@ -222,12 +239,14 @@ def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINU
         return pass_record
     deadline = clock() + budget_minutes*60
     total_changed = total_bytes = 0
-    for name in steps:
+    for index, name in enumerate(steps):
         if clock() >= deadline:
             pass_record['stop_reason'] = 'time_budget'
             break
-        rec = run_step(name, roots, apply=apply, state_dir=state, out_dir=out_dir, deadline=deadline,
-                       min_battery=min_battery, poll=poll, grace=grace, clock=clock)
+        last_step = index == len(steps) - 1
+        step_deadline = deadline if last_step else clock() + (deadline - clock())*FIRST_STEP_SHARE
+        rec = run_step(name, roots, apply=apply, state_dir=state, out_dir=out_dir, deadline=step_deadline,
+                       final_deadline=deadline, min_battery=min_battery, poll=poll, grace=grace, clock=clock)
         pass_record['steps'].append(rec)
         total_changed += rec['counts'].get('changed', 0)
         total_bytes += rec['counts'].get('bytes', 0)
@@ -235,6 +254,8 @@ def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINU
         if status is not None and rec['counts']:
             # A step that checked files counts as progress even when it was cut short.
             status.progress(changed=total_changed, bytes=total_bytes, step=name)
+        if rec['stop'] and rec['stop'][0] == 'step_budget':
+            continue  # this step used its share and goes on next pass; the next step runs now
         if rec['stop']:
             pass_record['stop_reason'], pass_record['stop_detail'] = rec['stop'][0], rec['stop'][1]
             break

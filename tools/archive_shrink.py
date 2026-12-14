@@ -79,6 +79,7 @@ ADOBE = 0xee
 # Photo, MPF) are now kept, so photos skipped as has_trailer under v1 are retried.
 SKIP_RULES = 'resave-q92-v2'
 JOURNAL = 'archive_journal.jsonl'
+DRYRUN_CACHE = 'archive_dryrun_measured.jsonl'  # dry-run only; the apply journal is never written by a dry run
 
 
 # ---------- re-save -----------------------------------------------------------
@@ -290,6 +291,34 @@ def reason_code(text):
     return text.split(' ')[0].split(':')[0] if text else text
 
 
+
+def load_dryrun_cache(path, min_psnr):
+    """{photo path: row} measured by earlier dry runs under the same rules. A torn last line is ignored."""
+    rows = {}
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get('rules') == SKIP_RULES and row.get('quality') == QUALITY and row.get('min_psnr') == min_psnr:
+            rows[row['path']] = row
+    return rows
+
+
+def remember_dryrun(path, row):
+    """Append one measured photo. A failed write never stops the run: the photo is simply measured again next time."""
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a') as stream:
+            stream.write(json.dumps(row, sort_keys=True) + '\n')
+    except OSError:
+        print(f'dry-run cache write failed (run goes on): {traceback.format_exc()}', file=sys.stderr)
+
+
 def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_psnr=MIN_PSNR,
                min_free_bytes=256*pb.MIB, old_patterns=pb.OLD_OPTIMIZERS, interrupt=None, progress=None, status=None):
     home = Path(home or Path.home())
@@ -301,20 +330,25 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
     started = time.monotonic()
     pb.DIR_FSYNC_ERRORS.clear()
     pb.BINDING_RETRIES.clear()
-    with pb.run_lock(state_dir):
+    with pb.run_lock(state_dir), pb.StopOnSigint() as stop:
         status and status.started()
         journal = pb.Journal(state_dir/JOURNAL, read_only=not apply)
         recovered = pb.recover(journal) if apply else pb.pending_recovery(journal)
+        cache_path = state_dir/DRYRUN_CACHE
+        cache = {} if apply else load_dryrun_cache(cache_path, min_psnr)
         report = dict(command='resave', mode='apply' if apply else 'dry_run', quality=QUALITY,
                       min_psnr=min_psnr, roots=[str(r) for r in roots], recovered=recovered,
                       files_seen=0, jpeg_seen=0, jpeg_bytes_seen=0, checked=0, replaced=0,
                       would_replace=0, reclaimed_bytes=0, would_reclaim_bytes=0,
-                      already_done=0, already_checked=0, reasons={}, refusals=[], failures=[],
+                      already_done=0, already_checked=0, already_measured=0, reasons={}, refusals=[], failures=[],
                       stop_reason='complete',
                       unreadable_processes_during_old_optimizer_check=unreadable)
         reasons = Counter()
         kinds = Counter()
         for _, entry, info, error in candidate_files(roots):
+            if stop.requested:
+                report['stop_reason'] = 'interrupted'
+                break
             if error is not None:
                 report['failures'].append(dict(path=entry.path, error=f'{type(error).__name__}: {error}'))
                 continue
@@ -344,17 +378,26 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
             if q is not None and q <= QUALITY:
                 reasons[f'already_quality_{q}'] += 1
                 continue
-            if limit and report['checked'] >= limit:
-                report['stop_reason'] = 'limit'
-                break
-            report['checked'] += 1
-            free = shutil.disk_usage(path.parent).free
-            if apply and free < min_free_bytes + 2*info.st_size:
-                report['stop_reason'] = 'low_space'
-                report['low_space'] = dict(free_bytes=free, needed_bytes=min_free_bytes+2*info.st_size, at=str(path))
-                break
+            hit = cache.get(str(path))
+            if hit and hit['stat'] == list(pb.fields(info)[:5]):
+                # Measured by an earlier dry run and unchanged since: carry its result, spend no time on it.
+                report['already_measured'] += 1
+                reason, saved = hit['reason'], hit['saved']
+            else:
+                hit = None
+                if limit and report['checked'] >= limit:
+                    report['stop_reason'] = 'limit'
+                    break
+                report['checked'] += 1
+                free = shutil.disk_usage(path.parent).free
+                if apply and free < min_free_bytes + 2*info.st_size:
+                    report['stop_reason'] = 'low_space'
+                    report['low_space'] = dict(free_bytes=free, needed_bytes=min_free_bytes+2*info.st_size, at=str(path))
+                    break
             try:
-                if apply:
+                if hit:
+                    pass
+                elif apply:
                     reason, saved = swap(journal, path, min_psnr, interrupt=interrupt)
                 else:
                     try:
@@ -370,6 +413,9 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                 report['failures'].append(dict(path=str(path), error=f'{type(exc).__name__}: {exc}',
                                                trace=traceback.format_exc()))
                 continue
+            if not apply and not hit:
+                remember_dryrun(cache_path, dict(path=str(path), stat=list(pb.fields(info)[:5]), reason=reason,
+                                                 saved=saved, rules=SKIP_RULES, quality=QUALITY, min_psnr=min_psnr))
             reasons[reason_code(reason)] += 1
             if saved:
                 key = ('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes')
@@ -543,6 +589,8 @@ def summary(r):
              f"Reasons: {r['reasons']}."]
     if r.get('trailer_kinds'):
         lines.append(f"Data after the image (refused): {r['trailer_kinds']}.")
+    if r.get('already_measured'):
+        lines.append(f"Carried from earlier dry runs (unchanged since, not measured again): {r['already_measured']}.")
     if r['already_done'] or r['already_checked']:
         lines.append(f"Skipped as done in an earlier run: {r['already_done']} re-saved, {r['already_checked']} checked.")
     rec = r.get('recovered') or {}
