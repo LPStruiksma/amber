@@ -215,6 +215,15 @@ def bootstrap_range(rows, eligible_bytes, resamples=1000, seed=79):
     return totals[int(0.05 * (len(totals) - 1))], totals[int(0.95 * (len(totals) - 1))]
 
 
+def select_sample(population, sample):
+    """Reproducible uniform sample without replacement; zero means all."""
+    if sample < 0:
+        raise ValueError('sample must be nonnegative')
+    if not sample or sample >= len(population):
+        return population
+    return random.Random(79).sample(population, sample)
+
+
 def measure(roots, *, sample=500, metric='ssim', target=None, blocks=1500, state_dir=None,
             progress=None):
     started = time.monotonic()
@@ -235,8 +244,7 @@ def measure(roots, *, sample=500, metric='ssim', target=None, blocks=1500, state
             continue
         jpegs.append((entry.path, info.st_size))
     eligible_bytes = sum(s for _, s in jpegs)
-    step = max(1, len(jpegs) // sample) if sample else 1
-    picked = jpegs[::step][:sample] if sample else jpegs
+    picked = select_sample(sorted(jpegs), sample)
     rows, reasons, too_large = [], Counter(), 0
     for i, (path, _) in enumerate(picked, 1):
         try:
@@ -324,7 +332,8 @@ def main(argv=None):
     Image.MAX_IMAGE_PIXELS = None  # read-only and per photo: huge photos are skipped by MAX_RESAVE_PIXELS
     report = measure(args.folder, sample=args.sample, metric=args.metric, target=args.target,
                      blocks=args.blocks, state_dir=args.state_dir, progress=sys.stderr)
-    Path(args.out).write_text(json.dumps(report, indent=1, sort_keys=True))
+    with Path(args.out).open('x', encoding='utf-8') as output:
+        json.dump(report, output, indent=1, sort_keys=True)
     print(summary(report))
     return 0
 
