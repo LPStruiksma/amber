@@ -25,6 +25,7 @@ import re
 from pathlib import Path
 import shutil
 import sqlite3
+import signal
 import stat
 import subprocess
 import sys
@@ -224,6 +225,30 @@ def run_lock(state_dir):
         yield
     finally:
         os.close(fd)
+
+
+# ---------- graceful stop ------------------------------------------------------
+
+class StopOnSigint:
+    """SIGINT asks a long run to stop between files, never in the middle of one.
+
+    The run then ends as a normal report with stop_reason 'interrupted' (autopilot and the phone job
+    runner stop a pass with SIGINT and need the counts). Off the main thread it does nothing."""
+
+    def __init__(self):
+        self.requested = False
+        self.previous = None
+
+    def __enter__(self):
+        try:
+            self.previous = signal.signal(signal.SIGINT, lambda *_: setattr(self, 'requested', True))
+        except ValueError:
+            self.previous = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.previous is not None:
+            signal.signal(signal.SIGINT, self.previous)
 
 
 # ---------- append-only journal ---------------------------------------------

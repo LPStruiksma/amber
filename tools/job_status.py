@@ -21,6 +21,12 @@ Rules this implements (autodev docs/agents/standing-rules.md section 7, R-LIVE-0
     on the phone that is older than main by more than 2 h alarms with the named owner (Lukas) and
     the exact install commands.
 
+Storage weather (amber#76): at the start and end of each job a sample of free/total bytes of shared
+storage is appended to <status>/storage_samples.jsonl (numbers only, no paths). `show` ends with one
+plain line: fill rate (GB/day, AMBER's own savings added back), forecast full date with a range, and
+days gained by AMBER in the last 7 days. With fewer than 3 samples over 2 days it says so.
+No background sampler: a sample is only taken when an AMBER command already runs.
+
 Never let a status write stop a job: a write failure is printed to stderr in full and the job goes on.
 """
 import argparse
@@ -45,6 +51,14 @@ REPO = 'LPStruiksma/amber'
 ALARM_LABELS = ('next:strategy', 'priority:max')
 DEFAULT_STATE_DIR = '.local/share/amber'
 # Keys that carry a photo or folder path: kept in the job's own report, not in the status file.
+SAMPLES_FILE = 'storage_samples.jsonl'
+MIN_SAMPLES = 3
+MIN_SPAN_SECONDS = 2 * 86400
+GAIN_WINDOW_SECONDS = 7 * 86400
+DAY = 86400
+# Report keys: cumulative per job (journal totals) and per run.
+CUMULATIVE_KEYS = ('total_reclaimed_by_amber_bytes', 'total_reclaimed_by_archive_shrink_bytes')
+RUN_KEYS = ('freed_bytes',)
 PRIVATE_KEYS = frozenset({'folder', 'roots', 'at', 'path', 'paths', 'tmp', 'keep', 'remove'})
 
 
@@ -116,6 +130,98 @@ def failure_summary(report):
     return dict(total=len(items), texts=[dict(text=t, count=n) for t, n in sorted(texts.items(), key=lambda kv: -kv[1])])
 
 
+# ---------- storage weather -----------------------------------------------------------
+
+def default_disk_usage(state_dir):
+    """(free, total) bytes of shared storage; the state dir's volume when shared storage is absent."""
+    shared = Path.home()/'storage'/'shared'
+    target = Path(os.environ.get('AMBER_STORAGE_PATH') or (shared if shared.is_dir() else state_dir))
+    u = shutil.disk_usage(target)
+    return u.free, u.total
+
+
+def record_sample(status_path, t, disk_usage, job, **extra):
+    """Append one sample. Never raises: a failure is printed in full and the job goes on."""
+    try:
+        free, total = disk_usage()
+        row = dict(t=now_iso(t), free=free, total=total, job=job, **extra)
+        path = Path(status_path).parent/SAMPLES_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a') as f:
+            f.write(json.dumps(row, sort_keys=True) + '\n')
+    except Exception:
+        print(f'storage sample failed (job goes on): {traceback.format_exc()}', file=sys.stderr)
+
+
+def load_samples(state_dir=None):
+    path = status_dir(state_dir)/SAMPLES_FILE
+    rows = []
+    try:
+        for line in path.read_text().splitlines():
+            try:
+                row = json.loads(line)
+                parse_iso(row['t'])
+                rows.append(row)
+            except (ValueError, KeyError):
+                continue  # a torn or foreign line is skipped, the rest still counts
+    except OSError:
+        pass
+    return sorted(rows, key=lambda r: r['t'])
+
+
+def amber_freed_deltas(rows):
+    """[(t, bytes AMBER freed since that job's previous sample)] from the cumulative/per-run fields."""
+    last, out = {}, []
+    for r in rows:
+        freed = r.get('amber_run_bytes') or 0
+        if 'amber_total_bytes' in r:
+            freed += max(0, r['amber_total_bytes'] - last.get(r['job'], 0))
+            last[r['job']] = r['amber_total_bytes']
+        if freed:
+            out.append((parse_iso(r['t']), freed))
+    return out
+
+
+def storage_weather(rows, *, now):
+    """Dict with fill rate, forecast range and days gained, or {'enough_data': False, 'text': ...}."""
+    pts = [(parse_iso(r['t']), r['free']) for r in rows]
+    span = pts[-1][0] - pts[0][0] if pts else 0
+    if len(pts) < MIN_SAMPLES or span < MIN_SPAN_SECONDS:
+        return dict(enough_data=False, samples=len(pts), span_days=round(span/DAY, 2),
+                    text=f'Storage weather: not enough data yet ({len(pts)} samples over {span/DAY:.1f} days; '
+                         f'needs {MIN_SAMPLES} over {MIN_SPAN_SECONDS//DAY} days).')
+    deltas = amber_freed_deltas(rows)
+    # Free space AMBER's savings added back out: what free would be had AMBER never freed anything.
+    adj = [(t, f - sum(b for dt, b in deltas if dt <= t)) for t, f in pts]
+    n = len(adj)
+    mt = sum(t for t, _ in adj)/n
+    my = sum(y for _, y in adj)/n
+    sxx = sum((t - mt)**2 for t, _ in adj)
+    slope = sum((t - mt)*(y - my) for t, y in adj)/sxx  # bytes/second, negative = filling
+    resid = sum((y - (my + slope*(t - mt)))**2 for t, y in adj)
+    se = (resid/(n - 2)/sxx)**0.5 if n > 2 else 0.0
+    rate = -slope*DAY
+    se_day = se*DAY
+    free_now = pts[-1][1]
+    freed_week = sum(b for dt, b in deltas if now - GAIN_WINDOW_SECONDS < dt <= now)
+    out = dict(enough_data=True, samples=n, span_days=round(span/DAY, 2), rate_gb_per_day=round(rate/1e9, 3),
+               rate_se_gb_per_day=round(se_day/1e9, 3), free_gb=round(free_now/1e9, 1),
+               freed_7d_gb=round(freed_week/1e9, 2), days_gained=None, full_date=None, full_range=None)
+    if rate - se_day <= 0:
+        out['text'] = (f'Storage weather: no stable fill trend yet ({rate/1e9:+.2f} GB/day, uncertainty '
+                       f'{se_day/1e9:.2f}); {free_now/1e9:.0f} GB free; AMBER freed {freed_week/1e9:.1f} GB in 7 days.')
+        return out
+    date = lambda days: time.strftime('%Y-%m-%d', time.gmtime(now + days*DAY))
+    mid = free_now/rate
+    early, late = free_now/(rate + se_day), free_now/(rate - se_day)
+    out.update(full_date=date(mid), full_range=[date(early), date(late)],
+               days_gained=round(freed_week/rate, 1))
+    out['text'] = (f'Storage weather: filling {rate/1e9:.2f} GB/day (without AMBER); full about {date(mid)} '
+                   f'(range {date(early)} to {date(late)}); AMBER freed {freed_week/1e9:.1f} GB in 7 days '
+                   f'= {freed_week/rate:.1f} days gained.')
+    return out
+
+
 def _atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
@@ -126,11 +232,13 @@ def _atomic_write(path, data):
 class JobStatus:
     """One job's status file. Writes never raise: a failure goes to stderr in full."""
 
-    def __init__(self, state_dir, job, command, mode, *, clock=time.time, tools_dir=None, throttle=WRITE_THROTTLE_SECONDS):
+    def __init__(self, state_dir, job, command, mode, *, clock=time.time, tools_dir=None, throttle=WRITE_THROTTLE_SECONDS,
+                 disk_usage=None):
         self.state_dir = Path(state_dir) if state_dir else Path.home()/DEFAULT_STATE_DIR
         self.path = status_dir(self.state_dir)/f'{job}.json'
         self.clock = clock
         self.throttle = throttle
+        self.disk_usage = disk_usage or (lambda: default_disk_usage(self.state_dir))
         self.last_write = 0.0
         self.previous = self.read(self.path) or {}
         self.refused_in_a_row = self.previous.get('attempts_refused_in_a_row', 0)
@@ -146,6 +254,18 @@ class JobStatus:
         """Call once the run lock is held: only the running process may write 'running'."""
         self.data['last_progress_at'] = now_iso(self.clock())
         self._write(force=True)
+        self._sample('start')
+
+    def _sample(self, when, report=None):
+        extra = {}
+        if report and self.data.get('mode') != 'dry_run':
+            for k in CUMULATIVE_KEYS:
+                if isinstance(report.get(k), int):
+                    extra['amber_total_bytes'] = report[k]
+            for k in RUN_KEYS:
+                if isinstance(report.get(k), int):
+                    extra['amber_run_bytes'] = report[k]
+        record_sample(self.path, self.clock(), self.disk_usage, self.data['job'], when=when, **extra)
 
     @staticmethod
     def read(path):
@@ -194,11 +314,13 @@ class JobStatus:
             self.data['full_record'] = report_file
             self.data['attempts_refused_in_a_row'] = 0
             self._write(force=True)
+            self._sample('end', report)
         else:
             self._stop('stopped', reason, f'run stopped early: {reason}', report.get(reason) or {}, streak=False)
             self.data['failures'] = failures
             self.data['full_record'] = report_file
             self._write(force=True)
+            self._sample('end', report)
 
     def _stop(self, state, code, text, detail, *, streak):
         detail = dict(detail or {})
@@ -217,6 +339,7 @@ class JobStatus:
         self.data['stop'] = dict(code=code, text=text, store=store, reset=reset, detail=kept,
                                  detail_kept_out=left_out, at=now_iso(self.clock()))
         self._write(force=True)
+        self._sample('end')
 
 
 # ---------- reading: the alarm --------------------------------------------------------
@@ -334,14 +457,16 @@ def main(argv=None):
     if args.command == 'reset':
         d = status_dir(args.state_dir)
         removed = sorted(p.name for p in d.glob('*.json')) if d.is_dir() else []
-        if d.is_dir():
-            shutil.rmtree(d)
+        for name in removed:
+            (d/name).unlink()
         print(json.dumps(dict(reset='all job status files', removed=removed,
-                              not_touched='run locks (released by their process), journals (history)'), indent=1))
+                              not_touched='run locks (released by their process), journals (history), '
+                                          f'{SAMPLES_FILE} (storage history)'), indent=1))
         return 0
     jobs = load_all(args.state_dir)
     if args.command == 'show':
         print(json.dumps(jobs, indent=1, sort_keys=True))
+        print(storage_weather(load_samples(args.state_dir), now=time.time())['text'])
         return 0
     main_info, fetch_error = None, None
     if args.fetch_main:

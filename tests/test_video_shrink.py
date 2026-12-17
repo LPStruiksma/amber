@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import video_shrink as shrink
 from tools import video_batch_canary as fixtures
@@ -48,6 +49,34 @@ class VideoShrinkTests(unittest.TestCase):
         self.assertEqual(digest(self.video), self.original_hash)
         self.assertEqual(self.video.stat().st_mtime_ns, self.original_mtime)
         self.assertFalse((self.state / shrink.JOURNAL).exists())
+
+    def test_second_dry_run_carries_the_first_measurement_without_encoding(self):
+        first = self.execute()
+        self.assertEqual((first["would_replace"], first["already_measured"]), (1, 0), first)
+        with unittest.mock.patch.object(shrink.vp, "measure", side_effect=AssertionError("encoded again")):
+            second = self.execute()
+        self.assertEqual((second["would_replace"], second["already_measured"]), (1, 1), second)
+        self.assertEqual(second["would_reclaim_bytes"], first["would_reclaim_bytes"])
+        self.assertFalse((self.state / shrink.JOURNAL).exists())
+        self.video.write_bytes(self.video.read_bytes() + b"\0")  # changed since: measured again
+        with unittest.mock.patch.object(shrink.vp, "measure", wraps=shrink.vp.measure) as measure:
+            third = self.execute()
+        self.assertEqual(third["already_measured"], 0)
+        self.assertEqual(measure.call_count, 1)
+
+    def test_sigint_between_videos_ends_as_a_report(self):
+        second = self.folder / "clip2.mp4"
+        shutil.copy(self.video, second)
+        real = shrink.vp.measure
+
+        def measure_then_interrupt(*args, **kwargs):
+            result = real(*args, **kwargs)
+            os.kill(os.getpid(), __import__("signal").SIGINT)
+            return result
+        with unittest.mock.patch.object(shrink.vp, "measure", side_effect=measure_then_interrupt):
+            report = self.execute()
+        self.assertEqual(report["stop_reason"], "interrupted")
+        self.assertEqual(report["would_replace"], 1)
 
     def test_apply_and_rerun_count_exactly_once(self):
         first = self.execute(apply=True)
