@@ -340,6 +340,9 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                       min_psnr=min_psnr, roots=[str(r) for r in roots], recovered=recovered,
                       files_seen=0, jpeg_seen=0, jpeg_bytes_seen=0, checked=0, replaced=0,
                       would_replace=0, reclaimed_bytes=0, would_reclaim_bytes=0,
+                      # #89: a dry-run estimate is split into what this run measured and what it carried
+                      # from earlier dry runs, so two previews of the same input show zero new bytes.
+                      would_reclaim_new_bytes=0, would_reclaim_carried_bytes=0,
                       already_done=0, already_checked=0, already_measured=0, reasons={}, refusals=[], failures=[],
                       stop_reason='complete',
                       unreadable_processes_during_old_optimizer_check=unreadable)
@@ -421,6 +424,8 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                 key = ('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes')
                 report[key[0]] += 1
                 report[key[1]] += saved
+                if not apply:
+                    report['would_reclaim_carried_bytes' if hit else 'would_reclaim_new_bytes'] += saved
             elif not reason.startswith('already_quality_'):
                 report['refusals'].append(dict(path=str(path), reason=reason))
                 if reason.startswith('has_trailer kind='):
@@ -591,6 +596,9 @@ def summary(r):
         lines.append(f"Data after the image (refused): {r['trailer_kinds']}.")
     if r.get('already_measured'):
         lines.append(f"Carried from earlier dry runs (unchanged since, not measured again): {r['already_measured']}.")
+    if not apply:
+        lines.append(f"Estimate only, nothing freed: newly measured {r.get('would_reclaim_new_bytes', 0)/1e9:.2f} GB, "
+                     f"carried from earlier dry runs {r.get('would_reclaim_carried_bytes', 0)/1e9:.2f} GB.")
     if r['already_done'] or r['already_checked']:
         lines.append(f"Skipped as done in an earlier run: {r['already_done']} re-saved, {r['already_checked']} checked.")
     rec = r.get('recovered') or {}

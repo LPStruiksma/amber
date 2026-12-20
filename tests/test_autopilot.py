@@ -200,6 +200,35 @@ class FakeSteps(Base):
         self.assertIn('returncode', step['report_missing'])
         self.assertEqual(rec['changed'], 7)
 
+    def test_a_job_status_left_by_an_earlier_run_is_not_counted_as_this_steps_progress(self):
+        old = js.JobStatus(str(self.state), 'archive_shrink_resave', 'resave', 'dry_run', throttle=0,
+                           clock=lambda: time.time() - 3600)
+        old.started()
+        old.progress(would_replace=5, would_reclaim_bytes=999, already_done=0)
+        mute = self.root/'mute.py'
+        mute.write_text('import time\ntime.sleep(120)\n')
+        with mock.patch.object(ap, 'ARCHIVE_SHRINK', mute):
+            rec = self.run_pass(budget_minutes=0.05, grace=0.5, steps=('photos',))
+        step = rec['steps'][0]
+        self.assertEqual(step['counts'], {})
+        self.assertIn('earlier run', step['counts_from'])
+        self.assertTrue(step['report_missing']['job_status_started_at'].endswith('Z'))
+        self.assertEqual((rec['changed'], rec['estimated_bytes']), (0, 0))
+
+    def test_a_stage_that_stops_early_names_its_reason_in_the_pass(self):
+        lowspace = self.root/'lowspace.py'
+        lowspace.write_text(textwrap.dedent('''
+            import json, sys
+            from pathlib import Path
+            out = Path(sys.argv[sys.argv.index('--out') + 1])
+            out.write_text(json.dumps(dict(stop_reason='low_space', low_space=dict(free_bytes=1, needed_bytes=9),
+                                           would_replace=0, would_reclaim_bytes=0)))
+        '''))
+        with mock.patch.object(ap, 'ARCHIVE_SHRINK', lowspace):
+            rec = self.run_pass(steps=('photos',))
+        self.assertEqual(rec['stage_stops'], {'photos': 'low_space'})
+        self.assertIn('photos=low_space', ap.summary_line(rec, apply=False))
+
     def test_a_child_that_ignores_sigint_is_killed_after_the_grace_period(self):
         stubborn = self.root/'stubborn.py'
         stubborn.write_text('import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\ntime.sleep(120)\n')
@@ -233,6 +262,55 @@ class RealTools(Base):
         status = json.loads((self.state/'status'/'autopilot.json').read_text())
         self.assertEqual((status['state'], status['mode']), ('complete', 'dry_run'))
         self.assertNotIn(str(self.media), json.dumps(status))
+
+    def test_two_previews_of_the_same_input_report_zero_new_bytes_and_nothing_freed(self):
+        files = [self.photo(f'p{i}.jpg', i) for i in range(1, 4)]
+        first = self.run_pass(steps=('photos',))
+        second = self.run_pass(steps=('photos',))
+        self.assertGreater(first['estimated_new_bytes'], 0)
+        self.assertEqual(first['estimated_carried_bytes'], 0)
+        self.assertEqual(second['estimated_new_bytes'], 0)
+        self.assertEqual(second['estimated_carried_bytes'], first['estimated_bytes'])
+        self.assertEqual(second['estimated_bytes'], first['estimated_bytes'])
+        self.assertEqual((first['freed_bytes'], second['freed_bytes']), (0, 0))
+        self.assertIsInstance(second['disk_delta_bytes'], int)
+        line = ap.summary_line(second, apply=False)
+        self.assertIn('0.000 GB newly measured', line)
+        self.assertIn('0 GB freed', line)
+        self.assertTrue(all(f.exists() for f in files))
+
+    def test_photo_estimate_and_freed_bytes_match_independently_measured_sizes(self):
+        files = [self.photo(f'p{i}.jpg', i) for i in range(1, 4)]
+        sizes = {f: f.stat().st_size for f in files}
+        preview = self.run_pass(steps=('photos',))
+        applied = self.run_pass(apply=True, steps=('photos',))
+        measured = sum(sizes[f] - f.stat().st_size for f in files)
+        self.assertGreater(measured, 0)
+        self.assertEqual(applied['freed_bytes'], measured)
+        self.assertEqual(preview['estimated_bytes'], measured)
+        self.assertEqual(applied['estimated_bytes'], 0)
+
+    @unittest.skipUnless(HAVE_VIDEO, 'ffmpeg/ffprobe needed for the video step')
+    def test_video_estimate_splits_new_and_carried_and_freed_matches_measured_size(self):
+        import video_shrink as shrink
+        from tools import video_batch_canary as fixtures
+        clip = self.media/'clip.mp4'
+        fixtures.generate(clip)
+        size = clip.stat().st_size
+
+        def go(apply=False):
+            return shrink.run([self.media], apply=apply, state_dir=self.state, min_bytes=0, min_saving=0,
+                              min_free=0, timeout=600)
+        first, second = go(), go()
+        self.assertGreater(first['would_reclaim_new_bytes'], 0)
+        self.assertEqual(first['would_reclaim_carried_bytes'], 0)
+        self.assertEqual((second['would_reclaim_new_bytes'], second['would_reclaim_carried_bytes']),
+                         (0, first['would_reclaim_bytes']))
+        counts = ap.counts_of(second, apply=False)
+        self.assertEqual((counts['estimated_new_bytes'], counts['freed_bytes']), (0, 0))
+        applied = go(apply=True)
+        self.assertEqual(applied['reclaimed_bytes'], size - clip.stat().st_size)
+        self.assertEqual(ap.counts_of(applied, apply=True)['freed_bytes'], size - clip.stat().st_size)
 
     @unittest.skipUnless(HAVE_VIDEO, 'ffmpeg/ffprobe needed for the video step')
     def test_apply_second_run_touches_only_new_files(self):
@@ -322,6 +400,13 @@ class Scheduler(Base):
         out = json.loads(p.stdout)
         self.assertFalse(out['installed'])
         self.assertIn('Termux:API not installed', out['scheduler']['stderr'])
+        # #89: a refused registration is not saved as an installed job.
+        self.assertFalse((self.state/'autopilot'/'install.json').exists())
+        failed = json.loads((self.state/'autopilot'/'install-failed.json').read_text())
+        self.assertIn('Termux:API not installed', failed['scheduler']['stderr'])
+        status = json.loads(self.cli('status').stdout)
+        self.assertIsNone(status['installed'])
+        self.assertEqual(status['install_failed']['scheduler']['returncode'], 1)
 
     def test_missing_scheduler_refuses_with_raw_reason(self):
         (self.bin/'termux-job-scheduler').unlink()
@@ -338,7 +423,9 @@ class Scheduler(Base):
         out = json.loads(self.cli('status').stdout)
         self.assertEqual(out['last_run']['stop_reason'], 'complete')
         self.assertEqual(out['last_run']['changed'], 1)
-        self.assertGreater(out['last_run']['bytes_freed'], 0)
+        # #89: a dry run frees nothing; its figure is an estimate in its own field.
+        self.assertEqual(out['last_run']['bytes_freed'], 0)
+        self.assertGreater(out['last_run']['bytes_estimated'], 0)
         self.assertEqual(out['installed']['mode'], 'dry_run')
         self.assertTrue(out['next_run_at_earliest'].endswith('Z'))
         self.assertEqual(out['job_status']['job'], 'autopilot')

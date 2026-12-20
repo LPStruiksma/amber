@@ -187,9 +187,16 @@ def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, p
         # The tool left no report (killed, or crashed before writing it): keep what its own job status holds.
         fallback = job_status.JobStatus.read(job_status.status_dir(state_dir)/f'{STEP_JOBS[name]}.json') or {}
         last = fallback.get('last_progress') or {}
-        record['counts'] = counts_of(last, apply) if last else {}
-        record['counts_from'] = 'tool job status (no report file)' if last else 'none: no report and no job status'
-        record['report_missing'] = dict(returncode=proc.returncode, job_status_state=fallback.get('state'))
+        # #89: a job status written by an earlier run is not this step's progress; keep its age and origin.
+        stale = bool(fallback) and not fallback_is_current(fallback, record['started_at'])
+        record['counts'] = counts_of(last, apply) if last and not stale else {}
+        record['counts_from'] = ('tool job status (no report file)' if last and not stale else
+                                 f"none: job status is from an earlier run (started_at {fallback.get('started_at')})"
+                                 if stale else 'none: no report and no job status')
+        record['report_missing'] = dict(returncode=proc.returncode, job_status_state=fallback.get('state'),
+                                        job_status_started_at=fallback.get('started_at'),
+                                        job_status_last_progress_at=fallback.get('last_progress_at'),
+                                        job_status_mode=fallback.get('mode'))
     record['child_stop_reason'] = report.get('stop_reason') if report else None
     if record['stop'] is None and proc.returncode not in (0, 1):
         # The tool refused or crashed as a whole: keep its raw output (it never carries media bytes).
@@ -198,13 +205,45 @@ def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, p
     return record
 
 
+def fallback_is_current(fallback, step_started_at):
+    """True when the tool's job status was started by this step (same second or later), not by an earlier run."""
+    try:
+        return job_status.parse_iso(fallback['started_at']) >= job_status.parse_iso(step_started_at)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def counts_of(report, apply):
+    """Per-step counts. Estimated bytes (dry run) and freed bytes (apply) never share a field (#89).
+
+    `bytes` stays for older readers: freed bytes in apply mode, the whole estimate in a dry run."""
     n, b = (('replaced', 'reclaimed_bytes') if apply else ('would_replace', 'would_reclaim_bytes'))
     failures = report.get('failures', [])
+    estimate = 0 if apply else int(report.get('would_reclaim_bytes', 0))
+    carried = 0 if apply else int(report.get('would_reclaim_carried_bytes', 0))
+    new = 0 if apply else int(report.get('would_reclaim_new_bytes', estimate - carried))
     return dict(changed=int(report.get(n, 0)), bytes=int(report.get(b, 0)),
+                estimated_bytes=estimate, estimated_new_bytes=new, estimated_carried_bytes=carried,
+                freed_bytes=int(report.get('reclaimed_bytes', 0)) if apply else 0,
                 already_done=int(report.get('already_done', 0)),
                 carried_from_earlier_dry_runs=int(report.get('already_measured', 0)),
                 failures=len(failures) if isinstance(failures, list) else int(failures))
+
+
+BYTE_FIELDS = ('estimated_bytes', 'estimated_new_bytes', 'estimated_carried_bytes', 'freed_bytes')
+
+
+def free_bytes(roots):
+    """Free space per file system the folders live on: the measured side of the ledger (#89)."""
+    seen = {}
+    for r in roots:
+        try:
+            dev = os.stat(r).st_dev
+            if dev not in seen:
+                seen[dev] = shutil.disk_usage(r).free
+        except OSError:
+            continue
+    return sum(seen.values()) if seen else None
 
 
 # ---------- run ----------------------------------------------------------------------
@@ -232,10 +271,12 @@ def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINU
     pass_record = dict(command='autopilot', mode='apply' if apply else 'dry_run', started_at=now_iso(),
                        budget_minutes=budget_minutes, min_battery=min_battery,
                        folders_missing=missing, steps=[], stop_reason='complete',
-                       stop_detail={}, changed=0, bytes=0)
+                       stop_detail={}, changed=0, bytes=0, stage_stops={},
+                       **{f: 0 for f in BYTE_FIELDS}, disk_free_bytes_before=free_bytes(roots))
     first = stop_condition(min_battery)  # Refused here is a counted refusal with the raw error
     if first:
         pass_record['stop_reason'], pass_record['stop_detail'] = first
+        pass_record.update(disk_free_bytes_after=pass_record['disk_free_bytes_before'], disk_delta_bytes=0)
         return pass_record
     deadline = clock() + budget_minutes*60
     total_changed = total_bytes = 0
@@ -251,6 +292,12 @@ def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINU
         total_changed += rec['counts'].get('changed', 0)
         total_bytes += rec['counts'].get('bytes', 0)
         pass_record['changed'], pass_record['bytes'] = total_changed, total_bytes
+        for field in BYTE_FIELDS:
+            pass_record[field] += rec['counts'].get(field, 0)
+        if rec.get('child_stop_reason') not in (None, 'complete'):
+            pass_record['stage_stops'][name] = rec['child_stop_reason']
+        elif rec['stop']:
+            pass_record['stage_stops'][name] = rec['stop'][0]
         if status is not None and rec['counts']:
             # A step that checked files counts as progress even when it was cut short.
             status.progress(changed=total_changed, bytes=total_bytes, step=name)
@@ -260,6 +307,10 @@ def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINU
             pass_record['stop_reason'], pass_record['stop_detail'] = rec['stop'][0], rec['stop'][1]
             break
     pass_record['finished_at'] = now_iso()
+    pass_record['disk_free_bytes_after'] = free_bytes(roots)
+    before, after = pass_record['disk_free_bytes_before'], pass_record['disk_free_bytes_after']
+    # Measured, not predicted: other apps also write, so this is the file systems' change, not AMBER's alone.
+    pass_record['disk_delta_bytes'] = after - before if before is not None and after is not None else None
     return pass_record
 
 
@@ -301,13 +352,26 @@ def cmd_run(args):
     stop = record['stop_reason']
     # not_charging/battery_low/time_budget are normal stops (state "stopped"); finish keeps the full text.
     status.finish(dict(stop_reason=stop, **{stop: record['stop_detail']} if stop != 'complete' else {},
-                       changed=record['changed'], bytes=record['bytes']),
+                       changed=record['changed'], bytes=record['bytes'],
+                       **{f: record[f] for f in BYTE_FIELDS}, disk_delta_bytes=record['disk_delta_bytes']),
                   report_file=str(state/'autopilot'/LAST_RUN))
-    verb = ('Replaced' if args.apply else 'Dry run: would replace')
-    print(f"{verb} {record['changed']} file(s), {record['bytes']/1e9:.3f} GB "
-          f"{'freed' if args.apply else 'would be freed'}; stop={stop}; "
-          f"steps={[s['step'] for s in record['steps']]}; full record: {state/'autopilot'/LAST_RUN}")
+    print(summary_line(record, apply=args.apply) + f"; full record: {state/'autopilot'/LAST_RUN}")
     return 0
+
+
+def summary_line(record, *, apply):
+    """One line that never calls an estimate freed (#89)."""
+    delta = record.get('disk_delta_bytes')
+    measured = 'unknown' if delta is None else f"{delta/1e9:+.3f} GB"
+    if apply:
+        head = f"Replaced {record['changed']} file(s), {record['freed_bytes']/1e9:.3f} GB freed"
+    else:
+        head = (f"Dry run: would replace {record['changed']} file(s), {record['estimated_bytes']/1e9:.3f} GB "
+                f"would be freed (estimate: {record['estimated_new_bytes']/1e9:.3f} GB newly measured, "
+                f"{record['estimated_carried_bytes']/1e9:.3f} GB carried from earlier dry runs); 0 GB freed")
+    stages = ', '.join(f'{k}={v}' for k, v in record.get('stage_stops', {}).items()) or 'none'
+    return (f"{head}; measured free-space change {measured}; stop={record['stop_reason']}; "
+            f"stage stops: {stages}; steps={[s['step'] for s in record['steps']]}")
 
 
 # ---------- install / uninstall / status -------------------------------------------------
@@ -356,9 +420,13 @@ def cmd_install(args):
         print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
         return 2
     mode = 'apply' if args.apply else 'dry_run'
-    (state/'autopilot'/'install.json').write_text(json.dumps(
-        dict(installed_at=now_iso(), mode=mode, job_id=JOB_ID, period_hours=args.period_hours, scheduler=res),
-        indent=1, sort_keys=True))
+    entry = dict(installed_at=now_iso(), mode=mode, job_id=JOB_ID, period_hours=args.period_hours, scheduler=res)
+    # #89: install.json means "the scheduler accepted the job"; a refused registration keeps its raw output apart.
+    if res['returncode'] == 0:
+        (state/'autopilot'/'install.json').write_text(json.dumps(entry, indent=1, sort_keys=True))
+        (state/'autopilot'/'install-failed.json').unlink(missing_ok=True)
+    else:
+        (state/'autopilot'/'install-failed.json').write_text(json.dumps(entry, indent=1, sort_keys=True))
     print(json.dumps(dict(installed=res['returncode'] == 0, mode=mode, job_id=JOB_ID,
                           period_hours=args.period_hours, scheduler=res, script=str(script)), indent=1, sort_keys=True))
     if mode == 'dry_run':
@@ -374,7 +442,7 @@ def cmd_uninstall(args):
     except pb.Refused as exc:
         print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
         return 2
-    for name in (JOB_SCRIPT, 'install.json'):
+    for name in (JOB_SCRIPT, 'install.json', 'install-failed.json'):
         (state/'autopilot'/name).unlink(missing_ok=True)
     print(json.dumps(dict(uninstalled=res['returncode'] == 0, job_id=JOB_ID, scheduler=res), indent=1, sort_keys=True))
     return 0 if res['returncode'] == 0 else 3
@@ -385,6 +453,7 @@ def cmd_status(args):
     out = dict(job_id=JOB_ID)
     install = job_status.JobStatus.read(state/'autopilot'/'install.json')
     out['installed'] = install
+    out['install_failed'] = job_status.JobStatus.read(state/'autopilot'/'install-failed.json')
     if install:
         next_t = None
         last = job_status.JobStatus.read(state/'autopilot'/LAST_RUN) or {}
@@ -399,7 +468,11 @@ def cmd_status(args):
     last = job_status.JobStatus.read(state/'autopilot'/LAST_RUN)
     out['last_run'] = None if not last else dict(
         started_at=last.get('started_at'), mode=last.get('mode'), changed=last.get('changed'),
-        bytes_freed=last.get('bytes'), stop_reason=last.get('stop_reason'), stop_detail=last.get('stop_detail'),
+        # #89: only real replacement frees bytes; a dry run's figure is an estimate.
+        bytes_freed=last.get('freed_bytes', last.get('bytes') if last.get('mode') == 'apply' else 0),
+        bytes_estimated=last.get('estimated_bytes'), bytes_estimated_new=last.get('estimated_new_bytes'),
+        bytes_estimated_carried=last.get('estimated_carried_bytes'), disk_delta_bytes=last.get('disk_delta_bytes'),
+        stage_stops=last.get('stage_stops'), stop_reason=last.get('stop_reason'), stop_detail=last.get('stop_detail'),
         steps=[dict(step=s['step'], returncode=s.get('returncode'), counts=s.get('counts')) for s in last.get('steps', [])])
     out['job_status'] = job_status.JobStatus.read(job_status.status_dir(state)/f'{JOB_NAME}.json')
     try:

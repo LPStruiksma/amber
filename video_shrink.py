@@ -269,6 +269,7 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
     report = dict(mode="apply" if apply else "dry_run", roots=list(map(str, roots)),
                   scanned=0, eligible=0, attempted=0, replaced=0, would_replace=0,
                   reclaimed_bytes=0, would_reclaim_bytes=0, already_done=0, already_measured=0,
+                  would_reclaim_new_bytes=0, would_reclaim_carried_bytes=0,
                   reasons={}, failures=[], recovered=[], pending_recovery_elsewhere=[],
                   videos=[], stop_reason="complete")
     reasons, walk_errors = Counter(), []
@@ -312,6 +313,7 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                     if hit["reason"] == "verified":
                         report["would_replace"] += 1
                         report["would_reclaim_bytes"] += hit["saved_bytes"]
+                        report["would_reclaim_carried_bytes"] += hit["saved_bytes"]
                         outcome = "would_replace"
                     else:
                         reasons[hit["reason"]] += 1
@@ -359,6 +361,7 @@ def run(roots, *, apply=False, state_dir=None, min_bytes=MIN_BYTES,
                         saved = result["saved_bytes"]
                         report["would_replace"] += 1
                         report["would_reclaim_bytes"] += saved
+                        report["would_reclaim_new_bytes"] += saved
                         outcome = "would_replace"
                     else:
                         reasons[result["reason"]] += 1
@@ -415,6 +418,10 @@ def main(argv=None):
           f"{'freed' if args.apply else 'would be freed'}; "
           f"{report['already_done']} previously completed; "
           f"{report['already_measured']} carried from earlier dry runs; "
+          + ('' if args.apply else
+             f"estimate only: {report['would_reclaim_new_bytes']/1e9:.3f} GB newly measured, "
+             f"{report['would_reclaim_carried_bytes']/1e9:.3f} GB carried; ")
+          + f""
           f"stop={report['stop_reason']}; full report: {args.out}")
     return 0 if not report["failures"] else 1
 
