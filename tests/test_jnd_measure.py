@@ -155,6 +155,32 @@ class JndTests(unittest.TestCase):
         self.assertEqual(before, (original.read_bytes(), journal.read_bytes()))
         self.assertFalse((self.root / 'missing').exists())
 
+    def test_full_scan_counts_rejected_files_as_unchanged_bytes(self):
+        # One measurable JPEG plus a large unmeasurable one: a full scan must report exactly
+        # the measured saving, not extrapolate it over the rejected bytes (review 7739612363).
+        for p in self.photos.iterdir():
+            p.unlink()
+        (self.photos / 'flat.jpg').write_bytes(jpeg(flat()))
+        good = j.measure([self.photos], sample=0, state_dir=self.state)
+        measured_extra = good['sample_q92_bytes'] - good['sample_jnd_bytes']
+        measured_q92_saving = good['sample_original_bytes'] - good['sample_q92_bytes']
+        good_size = (self.photos / 'flat.jpg').stat().st_size
+        (self.photos / 'rejected.jpg').write_bytes(b'\xff\xd8' + b'\0' * (9 * good_size))
+        r = j.measure([self.photos], sample=0, state_dir=self.state)
+        self.assertEqual(r['sample_photos'], 1)
+        self.assertEqual(r['sample_rejected_files'], 1)
+        eligible = sum(p.stat().st_size for p in self.photos.iterdir())
+        # Full scan: the byte denominator is every eligible byte, so the extrapolation
+        # factor eligible/original is exactly 1 and the estimate equals the measured saving.
+        self.assertEqual(r['sample_original_bytes'], eligible)
+        self.assertEqual(r['sample_original_bytes'], good_size + r['sample_rejected_bytes'])
+        self.assertEqual(r['sample_q92_bytes'] - r['sample_jnd_bytes'], measured_extra)
+        self.assertEqual(r['sample_original_bytes'] - r['sample_q92_bytes'], measured_q92_saving)
+        self.assertEqual(r['extra_percent_of_original'],
+                         round(100 * measured_extra / eligible, 2))
+        lo, hi = r['extra_gb_range_5_95']
+        self.assertLessEqual(hi, round(measured_extra * 2 / 1e9, 3) + 0.001)
+
     def test_kill_criterion_flag(self):
         for p in self.photos.iterdir():
             p.unlink()

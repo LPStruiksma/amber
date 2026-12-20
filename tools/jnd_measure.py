@@ -246,14 +246,17 @@ def measure(roots, *, sample=500, metric='ssim', target=None, blocks=1500, state
     eligible_bytes = sum(s for _, s in jpegs)
     picked = select_sample(sorted(jpegs), sample)
     rows, reasons, too_large = [], Counter(), 0
-    for i, (path, _) in enumerate(picked, 1):
+    rejected_bytes = []  # selected but unmeasurable: counted as unchanged bytes (zero savings)
+    for i, (path, size) in enumerate(picked, 1):
         try:
             rows.append(measure_photo(Path(path).read_bytes(), score, target))
         except am.TooLarge as exc:
             too_large += 1
+            rejected_bytes.append(size)
             errors.append(dict(stage='too_large', path=path, error=f'TooLarge: {exc}'))
         except Exception as exc:  # one photo failing must not stop the measurement
             reasons[type(exc).__name__] += 1
+            rejected_bytes.append(size)
             errors.append(dict(stage='measure', path=path, error=f'{type(exc).__name__}: {exc}',
                                trace=traceback.format_exc()))
         if progress and i % 25 == 0:
@@ -265,13 +268,18 @@ def measure(roots, *, sample=500, metric='ssim', target=None, blocks=1500, state
                   skipped_already_resaved=skipped_resaved,
                   skipped_already_resaved_gb=round(skipped_bytes / 1e9, 3),
                   sample_photos=len(rows), sample_too_large_skipped=too_large,
+                  sample_rejected_files=len(rejected_bytes),
+                  sample_rejected_bytes=sum(rejected_bytes),
                   error_counts=dict(reasons), errors=errors, rows=rows)
     if rows:
-        orig = sum(r['original'] for r in rows)
-        q92 = sum(r['q92_bytes'] for r in rows)
-        jnd = sum(r['jnd_bytes'] for r in rows)
+        # Byte ratios cover every selected file: a rejected one stays as it is (no saving),
+        # so a full scan reports exactly the measured savings and a sample is not inflated.
+        observed = rows + [dict(original=b, q92_bytes=b, jnd_bytes=b) for b in rejected_bytes]
+        orig = sum(r['original'] for r in observed)
+        q92 = sum(r['q92_bytes'] for r in observed)
+        jnd = sum(r['jnd_bytes'] for r in observed)
         extra = q92 - jnd
-        lo, hi = bootstrap_range(rows, eligible_bytes)
+        lo, hi = bootstrap_range(observed, eligible_bytes)
         qs = Counter(r['chosen_quality'] for r in rows)
         times = sorted(r['seconds'] for r in rows)
         report.update(
