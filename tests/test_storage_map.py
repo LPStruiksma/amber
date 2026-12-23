@@ -4,7 +4,9 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -222,6 +224,93 @@ class StorageMapTests(unittest.TestCase):
         self.assertEqual(loaded["schema_version"], 1)
         self.assertTrue(loaded["read_only"])
         self.assertFalse(list(target.parent.glob("*.tmp")))
+
+    # ---------- Sources: the setting that lets storage fill (amber#77) ----------
+
+    def put(self, relative, size, days_ago=3):
+        """A sparse file of this size, last written so many days ago."""
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as stream:
+            stream.truncate(size)
+        when = time.time() - days_ago * 86400
+        os.utime(path, (when, when))
+        return path
+
+    def sources(self, codec=lambda path: "h264"):
+        """Scan without hashing the big sparse files; returns the section and what is printed."""
+        with mock.patch.object(sm.video_preview, "ffprobe",
+                               side_effect=lambda path: video_probe(codec(path))), \
+                mock.patch.object(sm.archive_shrink, "duplicate_groups", return_value=[]):
+            report = sm.scan([self.root], state_dir=self.state)
+        json.dumps(report)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            sm.print_summary(report)
+        return report["sources"], output.getvalue()
+
+    def test_sources_names_camera_and_messenger_settings_with_gb_a_month(self):
+        for number in range(4):
+            self.put(f"DCIM/Camera/clip{number}.mp4", 200_000_000)  # 53 Mbit/s
+        self.put("DCIM/Camera/small.mp4", 5_000_000)  # 1.3 Mbit/s: not what a camera setting causes
+        self.put("DCIM/Camera/old.mp4", 900_000_000, days_ago=45)
+        media = "Android/media/com.whatsapp/WhatsApp/Media/"
+        self.put(media + "WhatsApp Video/VID-1.mp4", 300_000_000)
+        self.put(media + "WhatsApp Video/VID-0.mp4", 150_000_000, days_ago=40)
+        self.put(media + "WhatsApp Video/Sent/VID-2.mp4", 700_000_000)
+        self.put(media + ".Statuses/s.mp4", 700_000_000)
+        self.put("Movies/Telegram/t.mp4", 250_000_000)
+        sources, printed = self.sources()
+        self.assertEqual([(tip["source"], tip["avoided_bytes_per_month"]) for tip in sources["tips"]],
+                         [("WhatsApp", 300_000_000), ("Telegram", 250_000_000), ("camera video", 200_000_000)])
+        self.assertEqual(sources["camera_h264_high_bitrate"]["files"], 4)
+        self.assertIn("up to 0.30 GB a month. WhatsApp > Settings > Storage and data", printed)
+        self.assertIn("the 30 days before: 0.15 GB", printed)
+        self.assertIn("camera video: 0.20 GB a month. Samsung Camera > Settings", printed)
+        self.assertNotIn(str(self.root), printed)
+        self.assertNotIn("clip0", json.dumps(sources))
+        print("\nGenerated Sources output:\n" + printed[printed.index("Sources"):])
+
+    def test_sources_prints_nothing_without_evidence(self):
+        self.put("DCIM/Camera/new.mp4", 900_000_000)
+        self.put("DCIM/Camera/photo.heic", 3_000_000)
+        self.put("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/a.webp", 1_000_000)
+        self.put("Movies/film.mp4", 900_000_000)
+        sources, printed = self.sources(
+            lambda path: "hevc" if "Camera" in path.parts else "h264")
+        self.assertEqual(sources["tips"], [])
+        self.assertNotIn("Sources", printed)
+        self.assertEqual(sources["camera_video_by_codec"]["video_hevc"]["files"], 1)
+        self.assertEqual(sources["camera_photo_by_format"]["heic_heif"]["files"], 1)
+
+    def test_sources_is_quiet_once_the_camera_setting_is_on(self):
+        self.put("DCIM/Camera/before.mp4", 900_000_000, days_ago=9)
+        self.put("DCIM/Camera/after.mp4", 300_000_000, days_ago=2)
+        sources, _ = self.sources(lambda path: "hevc" if path.stem == "after" else "h264")
+        self.assertTrue(sources["camera_setting_already_on"])
+        self.assertEqual(sources["tips"], [])
+
+    def test_sources_counts_a_video_amber_already_shrunk_as_the_camera_wrote_it(self):
+        shrunk = self.put("DCIM/Camera/clip.mp4", 300_000_000)
+        alias = self.base / "shared"  # Termux names the same folder ~/storage/shared
+        alias.symlink_to(self.root)
+        (self.state / sm.VIDEO_JOURNAL).write_text(json.dumps({
+            "path": str(alias / "DCIM/Camera/clip.mp4"), "state": "committed", "saved_bytes": 600_000_000,
+            "old": {"stat": [1, 2, 900_000_000]}, "final": {"stat": [1, 3, shrunk.stat().st_size]}}) + "\n")
+        sources, printed = self.sources(lambda path: "hevc" if path == shrunk else "h264")
+        self.assertFalse(sources["camera_setting_already_on"])
+        self.assertEqual(sources["tips"][0]["avoided_bytes_per_month"], 600_000_000)
+        self.assertIn("1 of them shrunk by AMBER since", printed)
+
+    def test_sources_survives_a_probe_without_duration(self):
+        self.put("DCIM/Camera/clip.mp4", 900_000_000)
+        probe = video_probe("h264")
+        probe["format"] = {"duration": "N/A"}
+        with mock.patch.object(sm.video_preview, "eligibility", return_value=(None, "small")), \
+                mock.patch.object(sys.modules[__name__], "video_probe", return_value=probe):
+            sources, _ = self.sources()
+        self.assertEqual(sources["camera_h264_unknown_bitrate_files"], 1)
+        self.assertEqual(sources["tips"], [])
 
 
 if __name__ == "__main__":

@@ -56,6 +56,27 @@ KINDS = ("jpeg", "heic_heif", "png", "other_images", *VIDEO_TYPES,
 GIB = 1024 ** 3
 GB = 1_000_000_000
 
+# "Sources": what arrived lately, and the one phone setting that would have kept it small.
+SOURCE_DAYS = 30
+SOURCE_MIN_BYTES = 100 * 1000 * 1000  # under 0.1 GB a month a setting is not worth changing
+HIGH_BITRATE = 10_000_000  # bit/s; phone cameras record H.264 above this, received clips stay below
+HEVC_FLOOR_RATIO = 0.25  # no journal sample yet: the least AMBER accepts for a video swap
+WHATSAPP_RECEIVED = ("whatsapp images", "whatsapp video", "whatsapp animated gifs",
+                     "whatsapp audio", "whatsapp documents")
+CAMERA_TIP = ("Samsung Camera > Settings > Advanced video options > High efficiency videos: on "
+              "(on newer One UI versions: Settings > Video format)")
+CAMERA_CITE = "https://www.samsung.com/us/support/answer/ANS10001353"
+MESSENGER_TIPS = {
+    "WhatsApp": ("WhatsApp > Settings > Storage and data > Media auto-download: untick videos, photos, "
+                 "audio and documents (Media visibility only hides files from the gallery)",
+                 "https://faq.whatsapp.com/366146522333492/?cms_platform=android"),
+    "WhatsApp Business": ("WhatsApp Business > Settings > Storage and data > Media auto-download: untick "
+                          "videos, photos, audio and documents",
+                          "https://faq.whatsapp.com/366146522333492/?cms_platform=android"),
+    "Telegram": ("Telegram > Settings > Data and Storage > Save to Gallery: off",
+                 "https://bugs.telegram.org/c/11028"),
+}
+
 
 def classify_extension(path):
     ext = path.suffix.casefold()
@@ -115,6 +136,103 @@ def _unreadable(report, bucket, path, exc):
     _diagnostic(report, "list_directory", path, exc)
 
 
+def messenger_of(path):
+    """The app that saved a received file here by itself, or None. What the owner sent does not count."""
+    parts = [part.casefold() for part in Path(path).parts[:-1]]
+    if any(part in ("sent", ".statuses") for part in parts):
+        return None
+    if any(part in WHATSAPP_RECEIVED or part.replace("whatsapp business", "whatsapp") in WHATSAPP_RECEIVED
+           for part in parts):
+        business = "com.whatsapp.w4b" in parts or any(part.startswith("whatsapp business") for part in parts)
+        return "WhatsApp Business" if business else "WhatsApp"
+    # "Save to Gallery" writes Pictures/Telegram and Movies/Telegram next to Telegram's own cache.
+    if any(pair in (("pictures", "telegram"), ("movies", "telegram")) for pair in zip(parts, parts[1:])):
+        return "Telegram"
+    return None
+
+
+def is_camera(path):
+    parts = [part.casefold() for part in Path(path).parts[:-1]]
+    return ("dcim", "camera") in zip(parts, parts[1:])
+
+
+def _note_source(report, path, info, kind, probed):
+    """Keep what the Sources section needs about one recent file; the paths stay in memory only."""
+    age_days = (report["_now"] - info.st_mtime) / 86400
+    if not 0 <= age_days < 2 * SOURCE_DAYS:
+        return
+    recent = age_days < SOURCE_DAYS
+    app = messenger_of(path)
+    if app:
+        row = report["_messengers"].setdefault(app, {"files": 0, "bytes": 0, "earlier_files": 0, "earlier_bytes": 0})
+        row["files" if recent else "earlier_files"] += 1
+        row["bytes" if recent else "earlier_bytes"] += info.st_size
+    elif recent and is_camera(path):
+        if path.suffix.casefold() in VIDEO_EXT:
+            report["_camera_videos"].append((str(path), info.st_size, info.st_mtime, kind, _duration(probed)))
+        elif kind in ("jpeg", "heic_heif", "png", "other_images"):
+            row = report["_camera_photos"].setdefault(kind, {"files": 0, "bytes": 0})
+            row["files"] += 1
+            row["bytes"] += info.st_size
+
+
+def _duration(probed):
+    try:
+        return float(((probed or {}).get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def build_sources(report, history):
+    """Name the setting that lets storage fill, with the GB a month it would have avoided."""
+    ratio = history["hevc_ratio"]
+    ratio_source = "video_shrink journal"
+    if ratio is None:
+        ratio, ratio_source = HEVC_FLOOR_RATIO, "no journal sample yet; AMBER's 25% minimum per video"
+    codecs, high, unknown = {}, {"files": 0, "bytes": 0, "avoided": 0, "shrunk_files": 0}, 0
+    newest = {"video_h264": 0.0, "video_hevc": 0.0}
+    for name, size, mtime, kind, duration in report["_camera_videos"]:
+        saved = None
+        done = history["video_committed"].get(os.path.realpath(name))
+        if done and done["new_size"] == size:
+            # AMBER already swapped this one: the camera wrote the larger H.264 file.
+            kind, size, saved = "video_h264", done["old_size"], done["saved_bytes"]
+        row = codecs.setdefault(kind, {"files": 0, "bytes": 0})
+        row["files"] += 1
+        row["bytes"] += size
+        if kind in newest:
+            newest[kind] = max(newest[kind], mtime)
+        if kind != "video_h264":
+            continue
+        if duration <= 0:
+            unknown += 1
+        elif size * 8 / duration >= HIGH_BITRATE:
+            high["files"] += 1
+            high["bytes"] += size
+            high["shrunk_files"] += saved is not None
+            high["avoided"] += saved if saved is not None else int(size * ratio)
+    # A newer recording that is HEVC as it left the camera shows the setting is on by now.
+    switched = newest["video_hevc"] > newest["video_h264"] > 0
+    tips = []
+    if high["avoided"] >= SOURCE_MIN_BYTES and not switched:
+        tips.append({"source": "camera video", "setting": CAMERA_TIP, "cite": CAMERA_CITE,
+                     "avoided_bytes_per_month": high["avoided"],
+                     "detail": f"{high['files']} H.264 videos at high bitrate, {_human_bytes(high['bytes'])} as recorded"
+                               + (f", {high['shrunk_files']} of them shrunk by AMBER since" if high["shrunk_files"] else "")
+                               + f"; saving ratio {ratio:.1%} ({ratio_source})"})
+    for app, row in sorted(report["_messengers"].items()):
+        if row["bytes"] >= SOURCE_MIN_BYTES:
+            setting, cite = MESSENGER_TIPS[app]
+            tips.append({"source": app, "setting": setting, "cite": cite, "avoided_bytes_per_month": row["bytes"],
+                         "upper_bound": True,
+                         "detail": f"{row['files']} received files; the {SOURCE_DAYS} days before: "
+                                   f"{_human_bytes(row['earlier_bytes'])}; what you open by hand still arrives"})
+    tips.sort(key=lambda item: (-item["avoided_bytes_per_month"], item["source"]))
+    return {"days": SOURCE_DAYS, "camera_video_by_codec": codecs, "camera_photo_by_format": report["_camera_photos"],
+            "camera_h264_high_bitrate": high, "camera_h264_unknown_bitrate_files": unknown,
+            "camera_setting_already_on": switched, "messengers": report["_messengers"], "tips": tips}
+
+
 def _video_details(path, size, report):
     """Probe once, then reuse the result for the existing eligibility rules."""
     try:
@@ -122,7 +240,7 @@ def _video_details(path, size, report):
     except Exception as exc:
         _diagnostic(report, "ffprobe", path, exc)
         report["video_refusal_reasons"][f"ffprobe:{type(exc).__name__}: {exc}"] += 1
-        return "video_other", None
+        return "video_other", None, None
 
     streams = probed.get("streams", [])
     videos = [s for s in streams if s.get("codec_type") == "video"]
@@ -136,7 +254,7 @@ def _video_details(path, size, report):
     else:
         report["video_eligible_files"] += 1
         report["video_eligible_bytes"] += size
-    return kind, details
+    return kind, details, probed
 
 
 def _photo_opportunity(path, size, report):
@@ -182,11 +300,12 @@ def _inspect_file(entry, bucket, info, report, seen):
     seen.add(identity)
     path = Path(entry.path)
     size = info.st_size
-    kind = classify_extension(path)
+    kind, probed = classify_extension(path), None
     if path.suffix.casefold() in VIDEO_EXT:
-        kind, _ = _video_details(path, size, report)
+        kind, _, probed = _video_details(path, size, report)
     elif kind == "jpeg":
         _photo_opportunity(path, size, report)
+    _note_source(report, path, info, kind, probed)
     _add_file(report, bucket, kind, size)
 
 
@@ -273,7 +392,8 @@ def _empty_report(roots):
         "duplicate_groups": 0, "duplicate_refusal_reasons": Counter(),
         "stat_error_count": 0, "repeated_file_references": 0,
         "unreadable_folders": [], "diagnostics": [],
-        "_started": time.monotonic(),
+        "_started": time.monotonic(), "_now": time.time(),
+        "_camera_videos": [], "_camera_photos": {}, "_messengers": {},
     }
 
 
@@ -372,6 +492,18 @@ def _history_ratio(rows, *, method_prefix=None):
     return (saved_bytes / old_bytes) if old_bytes else None
 
 
+def _committed_videos(rows):
+    """Sizes before and after for every video AMBER swapped, by real path (Termux reaches
+    the same folder as ~/storage/shared and as /storage/emulated/0)."""
+    found = {}
+    for name, row in rows.items():
+        old, new = ((row.get(key) or {}).get("stat") or [] for key in ("old", "final"))
+        if row.get("state") == "committed" and len(old) >= 3 and len(new) >= 3:
+            found[os.path.realpath(name)] = {"old_size": int(old[2]), "new_size": int(new[2]),
+                                                "saved_bytes": int(row.get("saved_bytes", 0) or 0)}
+    return found
+
+
 def read_history(state_dir, report):
     archive_rows = _journal_rows(Path(state_dir) / ARCHIVE_JOURNAL, report)
     video_rows = _journal_rows(Path(state_dir) / VIDEO_JOURNAL, report)
@@ -387,6 +519,7 @@ def read_history(state_dir, report):
         "video_files": video_files,
         "q92_ratio": _history_ratio(archive_rows, method_prefix="resave_q92"),
         "hevc_ratio": _history_ratio(video_rows),
+        "video_committed": _committed_videos(video_rows),
         "archive_rows": len(archive_rows), "video_rows": len(video_rows)
     }
 
@@ -565,6 +698,9 @@ def scan(roots, *, state_dir=None, progress=None):
     report["journal_rows"] = {"archive_shrink": history["archive_rows"],
                               "video_shrink": history["video_rows"]}
     report["opportunities"] = _build_opportunities(report, history)
+    report["sources"] = build_sources(report, history)
+    for key in ("_now", "_camera_videos", "_camera_photos", "_messengers"):
+        report.pop(key)
     report["photo_refusal_reasons"] = dict(report["photo_refusal_reasons"].most_common())
     report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
     report["duplicate_refusal_reasons"] = dict(report["duplicate_refusal_reasons"].most_common())
@@ -614,6 +750,12 @@ def print_summary(report):
     print("Largest remaining storage observations:")
     for item in report["opportunities"]["biggest_levers"]:
         print(f"- {item['name']}: {_human_bytes(item['bytes'])} — {item['detail']}.")
+    if report["sources"]["tips"]:
+        print(f"Sources (last {report['sources']['days']} days): the setting that stops it")
+        for tip in report["sources"]["tips"]:
+            print(f"- {tip['source']}: {'up to ' if tip.get('upper_bound') else ''}"
+                  f"{_human_bytes(tip['avoided_bytes_per_month'])} a month. {tip['setting']}.")
+            print(f"  {tip['detail']}. Source: {tip['cite']}")
     if report["unreadable_folders"]:
         print(f"Unreadable folders: {len(report['unreadable_folders'])}; "
               "the JSON report keeps each exact errno and error text.")
