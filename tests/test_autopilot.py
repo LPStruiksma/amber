@@ -437,5 +437,129 @@ class Scheduler(Base):
         self.assertIsNone(out['installed'])
 
 
+class Notification(Base):
+    """amber#78: one quiet notification when a pass freed space or needs the owner, silence otherwise."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.root/'notifications.log'
+        helper = self.root/'libexec'/'termux-api'
+        helper.parent.mkdir()
+        helper.write_text(f'#!/bin/sh\necho "channel $@" >> {self.log}\n')
+        helper.chmod(0o755)
+        self.helper = helper
+        self.fake('termux-notification', f'echo "post $@" >> {self.log}')
+        self.fake('termux-notification-remove', f'echo "remove $@" >> {self.log}')
+
+    def log_lines(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def posts(self):
+        return [line for line in self.log_lines() if line.startswith('post')]
+
+    def last(self):
+        return json.loads((self.state/'autopilot'/'notification.json').read_text())
+
+    def broken_battery(self):
+        self.fake('termux-battery-status', 'echo "No Termux:API app" >&2; exit 3')
+
+    def record(self, **kw):
+        steps = [dict(step='photos', counts=dict(changed=212)), dict(step='videos', counts=dict(changed=1))]
+        return dict(dict(mode='apply', freed_bytes=1_310_000_000, steps=steps), **kw)
+
+    def test_text_names_gb_photos_and_videos_and_never_calls_an_estimate_freed(self):
+        self.assertEqual(ap.freed_text(self.record()), 'Freed 1.3 GB while charging: 212 photos, 1 video.')
+        self.assertEqual(ap.freed_text(self.record(freed_bytes=4_200_000)),
+                         'Freed 4.2 MB while charging: 212 photos, 1 video.')
+        self.assertIsNone(ap.freed_text(self.record(mode='dry_run')))
+        self.assertIsNone(ap.freed_text(self.record(freed_bytes=0)))
+
+    def test_a_pass_that_freed_space_posts_once_and_an_idle_pass_stays_silent(self):
+        photo = self.photo('a.jpg', 1)
+        size = photo.stat().st_size
+        self.cli('run', '--apply', '--folder', str(self.media))
+        self.assertLess(photo.stat().st_size, size)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertIn(f'Freed {ap.human_size(size - photo.stat().st_size)} while charging: 1 photo. Nothing needs you.',
+                      self.posts()[0])
+        self.assertIn('--id amber-autopilot --channel amber-quiet', self.posts()[0])
+        # Its own low channel; a priority on the post itself would lower Termux's shared channel.
+        self.assertIn('--es id amber-quiet --es name AMBER --es priority low', self.log_lines()[0])
+        self.assertNotIn('--priority', self.posts()[0])
+        self.assertNotIn(str(self.media), self.posts()[0])
+        self.cli('run', '--apply', '--folder', str(self.media))
+        self.battery(90, 'UNPLUGGED')
+        self.cli('run', '--apply', '--folder', str(self.media))
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.last()['silent'], 'nothing freed and nothing is wrong')
+
+    def test_a_dry_run_that_only_estimates_stays_silent(self):
+        self.photo('a.jpg', 1)
+        self.cli('run', '--folder', str(self.media))
+        self.assertEqual(self.log_lines(), [])
+
+    def test_a_refusal_is_told_once_with_its_exact_reason_and_taken_away_when_it_is_over(self):
+        self.broken_battery()
+        for _ in range(3):
+            self.cli('run', '--folder', str(self.media), code=2)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertIn('Needs you: battery_status_unavailable', self.posts()[0])
+        self.assertIn('already told', self.last()['silent'])
+        self.battery(100, 'PLUGGED_AC')
+        self.fake('termux-battery-status', f'cat {self.battery_file}')
+        self.battery(100, 'UNPLUGGED')
+        self.cli('run', '--folder', str(self.media))  # no step ran: this proves nothing
+        self.assertEqual(self.last()['need_told'], 'battery_status_unavailable')
+        self.battery(100, 'PLUGGED_AC')
+        self.cli('run', '--folder', str(self.media))
+        self.assertEqual(self.log_lines()[-1], 'remove amber-autopilot')
+        self.broken_battery()  # it comes back: told again
+        self.cli('run', '--folder', str(self.media), code=2)
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_a_failed_step_gives_the_tools_own_reason(self):
+        self.assertEqual(ap.failed_step_text(dict(step='videos', returncode=2, output_tail='{\n "reason": "ffmpeg_missing",\n}')),
+                         'the videos step failed (exit 2): ffmpeg_missing')
+        self.assertEqual(ap.failed_step_text(dict(step='photos', returncode=3, output_tail='Trace\nKeyError: x\n')),
+                         'the photos step failed (exit 3): KeyError: x')
+        self.assertEqual(ap.failed_step_text(dict(step='photos', returncode=-9, output_tail='')),
+                         'the photos step failed (exit -9): no output')
+
+    def test_another_active_run_needs_nobody(self):
+        fd = ap.lock(self.state)
+        self.addCleanup(os.close, fd)
+        self.cli('run', '--folder', str(self.media), code=2)
+        self.assertEqual(self.log_lines(), [])
+
+    def test_no_notify_and_the_mute_switch_turn_it_off(self):
+        self.broken_battery()
+        self.cli('run', '--no-notify', '--folder', str(self.media), code=2)
+        self.cli('notify-off')
+        self.cli('run', '--folder', str(self.media), code=2)
+        self.assertEqual(self.posts(), [])
+        self.assertIn('switched off at', self.last()['silent'])
+        self.cli('notify-on')
+        self.cli('run', '--folder', str(self.media), code=2)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertIn('notify-off --state-dir', self.posts()[0])  # the Mute button
+        self.cli('install', '--no-notify')
+        self.assertIn('--no-notify', (self.state/'autopilot'/'autopilot-job.sh').read_text())
+
+    def test_missing_command_or_channel_is_recorded_raw_and_the_pass_goes_on(self):
+        self.helper.write_text('#!/bin/sh\necho "app too old" >&2\nexit 7\n')
+        self.photo('a.jpg', 1)
+        self.cli('run', '--apply', '--folder', str(self.media))
+        self.assertEqual(self.posts(), [])  # never on a channel that could make a sound
+        self.assertEqual((self.last()['result']['channel']['returncode'], self.last()['result']['channel']['stderr']),
+                         (7, 'app too old\n'))
+        (self.bin/'termux-notification').unlink()
+        self.photo('b.jpg', 2)
+        self.cli('run', '--apply', '--folder', str(self.media))
+        self.assertIn('termux-notification not found', self.last()['result']['error'])
+        status = json.loads(self.cli('status').stdout)
+        self.assertFalse(status['notification']['last']['result']['posted'])
+        self.assertEqual(status['last_run']['stop_reason'], 'complete')
+
+
 if __name__ == '__main__':
     unittest.main()

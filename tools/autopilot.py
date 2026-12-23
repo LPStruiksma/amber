@@ -4,6 +4,7 @@
     python tools/autopilot.py install [--apply]    register ONE Android scheduled job (charging only, periodic)
     python tools/autopilot.py uninstall            remove that job
     python tools/autopilot.py status               last run, bytes freed, stop reason, next run
+    python tools/autopilot.py notify-off|notify-on the one quiet notification after a pass (default: on)
 
 A pass runs, in order, the existing `archive_shrink.py resave` and `video_shrink.py` on the owner's
 folders. Both are resumable through their own journals, so only new or unfinished files cost time.
@@ -31,11 +32,19 @@ Scheduler facts (termux-api-package scripts, checked 2026-12-13):
   * Android N and later: the minimum period is 900,000 ms (15 min). The default here is 6 h.
   * `--persisted true` keeps the job over reboots (needs Termux:API and the boot permission).
   * `--battery-not-low` is Android's own low mark; the 50% minimum is checked by this tool as well.
+
+Notification facts (termux-api app and termux-api-package sources, checked 2026-12-23):
+  * On Android 8+ the channel decides about sound, not the notification. Termux's own channel is shared
+    with every other script, and posting on it with a low priority lowers that channel for all of them.
+  * So AMBER posts on a channel of its own with low importance (no sound, no vibration).
+    `termux-notification-channel` cannot set the importance, but the app reads `--es priority low`,
+    so the channel is made through the same `libexec/termux-api` helper that script calls.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -66,6 +75,10 @@ STEP_JOBS = dict(photos='archive_shrink_resave', videos='video_shrink')
 AUTOPILOT_LOCK = 'autopilot.lock'
 LAST_RUN = 'last_run.json'
 JOB_SCRIPT = 'autopilot-job.sh'
+NOTIFY_ID = 'amber-autopilot'  # fixed, so a new notification replaces the previous one
+NOTIFY_CHANNEL = 'amber-quiet'
+NOTIFY_CONFIG = 'notify-config.json'
+NOTIFY_STATE = 'notification.json'
 
 
 def now_iso(t=None):
@@ -314,6 +327,112 @@ def run(*, apply=False, folders=None, state_dir=None, budget_minutes=BUDGET_MINU
     return pass_record
 
 
+# ---------- the one notification after a pass (amber#78) ---------------------------------
+
+def human_size(n):
+    return f'{n/1e9:.1f} GB' if n >= 1e8 else f'{max(n/1e6, 0.1):.1f} MB'
+
+
+def freed_text(record):
+    """"Freed 1.3 GB while charging: 212 photos, 3 videos.", or None when nothing was really freed."""
+    if record.get('mode') != 'apply' or record.get('freed_bytes', 0) <= 0:
+        return None
+    counts = {s['step']: s['counts'].get('changed', 0) for s in record['steps']}
+    parts = [f"{n} {name if n != 1 else name[:-1]}" for name, n in counts.items() if n]
+    return f"Freed {human_size(record['freed_bytes'])} while charging" + (f": {', '.join(parts)}." if parts else '.')
+
+
+def failed_step_text(detail):
+    """The exact reason a step failed as a whole: the tool's own refusal reason, else its last output line."""
+    tail = detail.get('output_tail', '')
+    reasons = re.findall(r'"reason": "([^"]+)"', tail)
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    said = reasons[-1] if reasons else lines[-1] if lines else 'no output'
+    return f"the {detail.get('step')} step failed (exit {detail.get('returncode')}): {said}"
+
+
+def _call(cmd):
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return dict(command=cmd[0], error=f'{type(exc).__name__}: {exc}')
+    return dict(command=cmd[0], returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+
+def _worked(result):
+    return result.get('returncode') == 0
+
+
+def post_notification(text, state):
+    """Post on AMBER's own quiet channel. Returns what happened, raw; never posts where it could make a sound."""
+    exe = shutil.which('termux-notification')
+    if exe is None:
+        return dict(posted=False, error='termux-notification not found on PATH (pkg install termux-api, and '
+                                        'install the Termux:API app)', path=os.environ.get('PATH', ''))
+    helper = Path(exe).resolve().parent.parent/'libexec'/'termux-api'
+    channel = _call([str(helper), 'NotificationChannel', '--es', 'id', NOTIFY_CHANNEL, '--es', 'name',
+                     'AMBER', '--es', 'priority', 'low'])
+    if not _worked(channel):
+        return dict(posted=False, error='the quiet channel could not be made, so nothing was posted', channel=channel)
+    mute = ' '.join(shlex_quote(part) for part in (sys.executable, str(Path(__file__).resolve()), 'notify-off',
+                                                   '--state-dir', str(Path(state).absolute())))
+    result = _call([exe, '--id', NOTIFY_ID, '--channel', NOTIFY_CHANNEL, '--alert-once', '--title', 'AMBER',
+                    '--content', text, '--button1', 'Mute', '--button1-action', mute])
+    return dict(posted=_worked(result), channel=channel, notification=result)
+
+
+def clear_notification():
+    exe = shutil.which('termux-notification-remove')
+    return _call([exe, NOTIFY_ID]) if exe else dict(error='termux-notification-remove not found on PATH')
+
+
+def notify(state, *, freed=None, need=None, need_code=None, enabled=True, worked=True):
+    """One notification when a pass freed space or needs the owner, silence otherwise.
+
+    A need is told once: while the same stop code repeats, later passes stay silent (no nagging every
+    6 h). The first pass that worked without it takes the old "Needs you" away; a pass that never started
+    a step (not charging, battery low) proves nothing. Never raises: the pass is what counts."""
+    try:
+        folder = Path(state)/'autopilot'
+        folder.mkdir(parents=True, exist_ok=True)
+        before = job_status.JobStatus.read(folder/NOTIFY_STATE) or {}
+        config = job_status.JobStatus.read(folder/NOTIFY_CONFIG) or {}
+        told = before.get('need_told')
+        entry = dict(at=now_iso(), need=need, need_code=need_code, need_told=told if need else None)
+        if not enabled or config.get('notify') is False:
+            entry['silent'] = '--no-notify' if not enabled else f"switched off at {config.get('changed_at')}"
+            entry['need_told'] = None
+        elif freed or (need and need_code != told):
+            text = f"{freed or ''} {'Needs you: ' + need if need else 'Nothing needs you.'}".strip()
+            entry.update(text=text, result=post_notification(text, state))
+            if need and entry['result']['posted']:
+                entry['need_told'] = need_code
+        elif need:
+            entry['silent'] = 'already told; the same reason still holds'
+        else:
+            entry['silent'] = 'nothing freed and nothing is wrong'
+            if told and not worked:
+                entry.update(need_told=told, silent='no step ran, so the earlier need still stands')
+            elif told:
+                entry['old_need_removed'] = clear_notification()
+        (folder/NOTIFY_STATE).write_text(json.dumps(entry, indent=1, sort_keys=True))
+        return entry
+    except Exception:
+        print(f'notification failed (the pass itself is not affected): {traceback.format_exc()}', file=sys.stderr)
+        return None
+
+
+def cmd_notify_switch(args):
+    folder = state_path(args.state_dir)/'autopilot'
+    folder.mkdir(parents=True, exist_ok=True)
+    entry = dict(notify=args.command == 'notify-on', changed_at=now_iso())
+    (folder/NOTIFY_CONFIG).write_text(json.dumps(entry, indent=1, sort_keys=True))
+    if not entry['notify']:
+        entry['removed'] = clear_notification()
+    print(json.dumps(entry, indent=1, sort_keys=True))
+    return 0
+
+
 def lock(state):
     import fcntl
     state.mkdir(parents=True, exist_ok=True)
@@ -338,10 +457,13 @@ def cmd_run(args):
                      min_battery=args.min_battery, poll=args.poll, grace=args.grace, status=status)
     except pb.Refused as exc:
         status.refused(str(exc), str(exc), exc.detail)
+        if str(exc) != 'another_amber_run_active':  # the run that is active reports for itself
+            notify(state, need=str(exc), need_code=str(exc), enabled=not args.no_notify)
         print(json.dumps(dict(status='refused', reason=str(exc), **exc.detail), indent=2, sort_keys=True))
         return 2
     except Exception as exc:
         status.crashed(exc)
+        notify(state, need=f'{type(exc).__name__}: {exc}', need_code=type(exc).__name__, enabled=not args.no_notify)
         raise
     finally:
         if fd is not None:
@@ -355,6 +477,10 @@ def cmd_run(args):
                        changed=record['changed'], bytes=record['bytes'],
                        **{f: record[f] for f in BYTE_FIELDS}, disk_delta_bytes=record['disk_delta_bytes']),
                   report_file=str(state/'autopilot'/LAST_RUN))
+    failed = stop == 'step_failed'
+    notify(state, freed=freed_text(record), need=failed_step_text(record['stop_detail']) if failed else None,
+           need_code=f"step_failed:{record['stop_detail'].get('step')}" if failed else None, enabled=not args.no_notify,
+           worked=bool(record['steps']))
     print(summary_line(record, apply=args.apply) + f"; full record: {state/'autopilot'/LAST_RUN}")
     return 0
 
@@ -386,12 +512,14 @@ def scheduler(args_list):
                 stdout=proc.stdout, stderr=proc.stderr)
 
 
-def job_script(state, *, apply, folders, budget_minutes, min_battery):
+def job_script(state, *, apply, folders, budget_minutes, min_battery, no_notify=False):
     py = shlex_quote(sys.executable)
     parts = [py, shlex_quote(str(Path(__file__).resolve())), 'run', '--state-dir', shlex_quote(str(state)),
              '--budget-minutes', str(budget_minutes), '--min-battery', str(min_battery)]
     if apply:
         parts.append('--apply')
+    if no_notify:
+        parts.append('--no-notify')
     for f in folders or []:
         parts += ['--folder', shlex_quote(str(f))]
     return ('#!/data/data/com.termux/files/usr/bin/sh\n'
@@ -410,7 +538,8 @@ def cmd_install(args):
         script = state/'autopilot'/JOB_SCRIPT
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(job_script(state, apply=args.apply, folders=args.folder,
-                                     budget_minutes=args.budget_minutes, min_battery=args.min_battery))
+                                     budget_minutes=args.budget_minutes, min_battery=args.min_battery,
+                                     no_notify=args.no_notify))
         script.chmod(0o700)
         period_ms = int(args.period_hours*3600*1000)
         res = scheduler(['--script', str(script), '--job-id', str(JOB_ID), '--period-ms', str(period_ms),
@@ -474,6 +603,8 @@ def cmd_status(args):
         bytes_estimated_carried=last.get('estimated_carried_bytes'), disk_delta_bytes=last.get('disk_delta_bytes'),
         stage_stops=last.get('stage_stops'), stop_reason=last.get('stop_reason'), stop_detail=last.get('stop_detail'),
         steps=[dict(step=s['step'], returncode=s.get('returncode'), counts=s.get('counts')) for s in last.get('steps', [])])
+    out['notification'] = dict(config=job_status.JobStatus.read(state/'autopilot'/NOTIFY_CONFIG),
+                               last=job_status.JobStatus.read(state/'autopilot'/NOTIFY_STATE))
     out['job_status'] = job_status.JobStatus.read(job_status.status_dir(state)/f'{JOB_NAME}.json')
     try:
         out['scheduler_pending'] = scheduler(['--pending'])
@@ -485,8 +616,9 @@ def cmd_status(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('run', 'install', 'uninstall', 'status'))
+    parser.add_argument('command', choices=('run', 'install', 'uninstall', 'status', 'notify-off', 'notify-on'))
     parser.add_argument('--apply', action='store_true', help='really replace files (default: dry run)')
+    parser.add_argument('--no-notify', action='store_true', help='no notification after this pass (install: after any)')
     parser.add_argument('--folder', action='append', help='folder to shrink (repeatable; default: DCIM Pictures '
                         'Download Documents Movies under ~/storage/shared)')
     parser.add_argument('--state-dir', help='journals, locks and status (default ~/.local/share/amber)')
@@ -496,7 +628,8 @@ def main(argv=None):
     parser.add_argument('--poll', type=float, default=POLL_SECONDS, help=argparse.SUPPRESS)
     parser.add_argument('--grace', type=float, default=GRACE_SECONDS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    return dict(run=cmd_run, install=cmd_install, uninstall=cmd_uninstall, status=cmd_status)[args.command](args)
+    return dict(run=cmd_run, install=cmd_install, uninstall=cmd_uninstall, status=cmd_status,
+                **{'notify-off': cmd_notify_switch, 'notify-on': cmd_notify_switch})[args.command](args)
 
 
 if __name__ == '__main__':
