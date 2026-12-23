@@ -100,6 +100,32 @@ class Counting(Base):
         self.assertEqual((unknown["verdict"], unknown["videos"]["shrinkable_bytes"]), ("undecided", None))
         self.assertEqual(self.measure_text(unknown).count("unknown"), 3)
 
+    def test_a_missing_ffprobe_or_failed_hash_never_reads_as_killed(self):
+        path = self.put(WHATSAPP + "WhatsApp Video/a.mp4", b"a", 3_000_000_000)
+        with mock.patch.object(mm.archive_shrink, "duplicate_groups", return_value=[]), \
+                mock.patch.object(mm.video_preview, "ffprobe", side_effect=FileNotFoundError(2, "No such file", "ffprobe")):
+            report = mm.measure(self.root, state_dir=self.state)
+        self.assertEqual((report["verdict"], report["unmeasured_bytes"]), ("undecided", 3_000_000_000))
+        self.assertIn("Not measured: 3.00 GB", self.measure_text(report))
+
+        def failed(roots, errors, progress=None):
+            errors.append(dict(stage="hash", path=str(path), error="OSError: [Errno 5] Input/output error"))
+            return []
+        with mock.patch.object(mm.archive_shrink, "duplicate_groups", side_effect=failed):
+            self.assertEqual(self.measure(ratio=0.1)["verdict"], "undecided")
+
+    def test_a_small_unreadable_video_does_not_block_the_verdict(self):
+        self.put(WHATSAPP + "WhatsApp Video/a.mp4", b"a", 30_000_000)
+        with mock.patch.object(mm.video_preview, "ffprobe", side_effect=RuntimeError("moov atom not found")):
+            self.assertEqual(mm.measure(self.root, state_dir=self.state)["verdict"], "killed")
+
+    def test_the_journal_ratio_alone_never_says_go_on(self):
+        self.put(WHATSAPP + "WhatsApp Video/a.mp4", b"a", 4_000_000_000)
+        (self.state / mm.sm.VIDEO_JOURNAL).write_text(json.dumps(
+            {"path": "/x.mp4", "state": "committed", "saved_bytes": 60, "old": {"stat": [1, 2, 100]}}) + "\n")
+        with mock.patch.object(mm.archive_shrink, "duplicate_groups", return_value=[]):
+            self.assertEqual(self.measure(ratio=None)["verdict"], "undecided")
+
     def measure_text(self, report):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

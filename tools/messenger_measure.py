@@ -140,18 +140,35 @@ def sample_ratio(videos, count, *, budget=SAMPLE_BUDGET_SECONDS, clock=time.mono
     return out
 
 
-def verdict(places, unreadable, duplicate_bytes, shrinkable_bytes, eligible_bytes):
-    """The round's kill criterion, or 'undecided' while the numbers cannot answer it."""
+def unmeasured(diagnostics):
+    """(bytes, files of unknown size) that failed to be probed or compared, so their gain is unknown, not zero."""
+    sizes, blind = {}, 0
+    for item in diagnostics:
+        stage, path = item["stage"], item["path"]
+        if stage != "ffprobe" and stage != "stat" and not stage.startswith("duplicate_"):
+            continue  # a photo that cannot be decoded has no part in the gain; folders are counted apart
+        try:
+            size = os.lstat(path).st_size
+        except OSError:
+            blind += 1
+            continue
+        if stage != "ffprobe" or size >= sm.VIDEO_MIN_BYTES:  # smaller videos are never shrunk
+            sizes[path] = size
+    return sum(sizes.values()), blind
+
+
+def verdict(places, unreadable, certain, unknown, blind=0):
+    """The round's kill criterion. `killed` only when even everything unknown could not reach the line."""
     if not places:
         return ("killed", "no messenger folder can be read") if unreadable else ("killed", "no messenger folder found")
-    certain = duplicate_bytes + (shrinkable_bytes or 0)
+    size, line = sm._human_bytes, sm._human_bytes(KILL_BELOW_BYTES)
     if certain >= KILL_BELOW_BYTES:
-        return "go on", f"{sm._human_bytes(certain)} to gain"
-    if unreadable:
-        return "undecided", f"{sm._human_bytes(certain)} to gain in what could be read; part could not be read"
-    if shrinkable_bytes is None and duplicate_bytes + eligible_bytes >= KILL_BELOW_BYTES:
-        return "undecided", "no clip could be encoded and there is no journal ratio"
-    return "killed", f"{sm._human_bytes(certain)} to gain, under {sm._human_bytes(KILL_BELOW_BYTES)}"
+        return "go on", f"{size(certain)} to gain"
+    if unreadable or blind:
+        return "undecided", f"{size(certain)} to gain in what could be read; part could not be read"
+    if certain + unknown >= KILL_BELOW_BYTES:
+        return "undecided", f"{size(certain)} measured, but {size(unknown)} could not be measured (reasons in JSON)"
+    return "killed", f"{size(certain)} to gain, under {line}"
 
 
 def measure(root, *, state_dir=None, samples=SAMPLES, progress=None):
@@ -178,7 +195,11 @@ def measure(root, *, state_dir=None, samples=SAMPLES, progress=None):
     else:
         ratio, source = (0.0, "nothing eligible") if not eligible else (None, "unknown: no clip encoded, no journal")
     shrinkable = None if ratio is None else int(eligible_bytes * ratio)
-    decision, why = verdict(places, report["unreadable_folders"], duplicate_bytes, shrinkable, eligible_bytes)
+    # Only a ratio measured on these videos counts as certain; the journal's is a hint.
+    failed_bytes, blind = unmeasured(report["diagnostics"])
+    measured = sample["ratio"] is not None
+    decision, why = verdict(places, report["unreadable_folders"], duplicate_bytes + (shrinkable if measured else 0),
+                            failed_bytes + (0 if measured else eligible_bytes), blind)
     out = {
         "schema": "amber-messenger-measure/v1", "read_only": True,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -190,7 +211,8 @@ def measure(root, *, state_dir=None, samples=SAMPLES, progress=None):
                        eligible_but_duplicate_files=report["video_eligible_files"] - len(eligible),
                        saving_ratio=ratio, ratio_source=source, journal_ratio=journal, shrinkable_bytes=shrinkable,
                        sample=sample, refusal_reasons=dict(report["video_refusal_reasons"].most_common())),
-        "gain_bytes": duplicate_bytes + (shrinkable or 0), "verdict": decision, "verdict_reason": why,
+        "gain_bytes": duplicate_bytes + (shrinkable or 0), "unmeasured_bytes": failed_bytes,
+        "verdict": decision, "verdict_reason": why,
         "unreadable_folders": report["unreadable_folders"], "diagnostics": report["diagnostics"],
     }
     whole = not (out["unreadable_folders"] or out["diagnostics"])
@@ -224,6 +246,8 @@ def print_summary(report):
                   + " (full text in JSON).")
     if report["unreadable_folders"]:
         print(f"Unreadable folders: {len(report['unreadable_folders'])}; the JSON keeps each exact error.")
+    if report["unmeasured_bytes"]:
+        print(f"Not measured: {size(report['unmeasured_bytes'])} failed to be probed or compared; exact errors in JSON.")
     print(f"To gain: {size(report['gain_bytes'])}. Verdict: {report['verdict']} — {report['verdict_reason']}.")
 
 
