@@ -254,6 +254,7 @@ def _video_details(path, size, report):
     else:
         report["video_eligible_files"] += 1
         report["video_eligible_bytes"] += size
+        report["_eligible_videos"].append((str(path), size))
     return kind, details, probed
 
 
@@ -393,7 +394,7 @@ def _empty_report(roots):
         "stat_error_count": 0, "repeated_file_references": 0,
         "unreadable_folders": [], "diagnostics": [],
         "_started": time.monotonic(), "_now": time.time(),
-        "_camera_videos": [], "_camera_photos": {}, "_messengers": {},
+        "_camera_videos": [], "_camera_photos": {}, "_messengers": {}, "_eligible_videos": [],
     }
 
 
@@ -699,7 +700,7 @@ def scan(roots, *, state_dir=None, progress=None):
                               "video_shrink": history["video_rows"]}
     report["opportunities"] = _build_opportunities(report, history)
     report["sources"] = build_sources(report, history)
-    for key in ("_now", "_camera_videos", "_camera_photos", "_messengers"):
+    for key in ("_now", "_camera_videos", "_camera_photos", "_messengers", "_eligible_videos"):
         report.pop(key)
     report["photo_refusal_reasons"] = dict(report["photo_refusal_reasons"].most_common())
     report["video_refusal_reasons"] = dict(report["video_refusal_reasons"].most_common())
