@@ -40,7 +40,6 @@
       "schemaVersion": 1,
       "unconditionalHumanOnlyPaths": [
         ".autodev/**",
-        ".github/**",
         "SECURITY.md",
         "AGENTS.md",
         "CLAUDE.md",
@@ -141,7 +140,6 @@
     ],
     "humanMergePaths": [
       ".autodev/**",
-      ".github/**",
       "SECURITY.md",
       "AGENTS.md",
       "CLAUDE.md",
