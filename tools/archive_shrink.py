@@ -232,7 +232,7 @@ def swap(journal, path, min_psnr, interrupt=None):
     """Build, verify and swap one photo. Returns (reason, saved bytes)."""
     old = pb.binding(path)
     atime = path.lstat().st_atime_ns
-    candidate = path.with_name(f'{pb.CANDIDATE_PREFIX}{os.getpid()}-{time.monotonic_ns()}-{path.name}')
+    candidate = pb.candidate_path(path)
     row = journal.write(dict(path=str(path), state='preparing', candidate=str(candidate), old=old,
                              atime_ns=atime, kind='jpeg', method=f'resave_q{QUALITY}'))
     if interrupt == 'after_preparing':
@@ -251,12 +251,7 @@ def swap(journal, path, min_psnr, interrupt=None):
     try:
         with candidate.open('xb') as stream:
             stream.write(data)
-        if stat.S_IMODE(candidate.lstat().st_mode) != old['stat'][3]:
-            os.chmod(candidate, old['stat'][3])
-        os.utime(candidate, ns=(atime, old['stat'][4]))
-        pb.sync_file(candidate)
-        new = pb.binding(candidate)
-        require(new['stat'][3:5] == old['stat'][3:5], 'attributes_not_preserved')
+        new = pb.keep_attributes(candidate, old, atime)
     except BaseException as exc:
         if os.path.lexists(candidate):
             os.unlink(candidate)
@@ -344,6 +339,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                       # from earlier dry runs, so two previews of the same input show zero new bytes.
                       would_reclaim_new_bytes=0, would_reclaim_carried_bytes=0,
                       already_done=0, already_checked=0, already_measured=0, reasons={}, refusals=[], failures=[],
+                      checked_failed=0,  # failures among `checked`; a file that is no image fails before that
                       stop_reason='complete',
                       unreadable_processes_during_old_optimizer_check=unreadable)
         reasons = Counter()
@@ -413,6 +409,7 @@ def run_resave(roots, *, apply=False, state_dir=None, home=None, limit=0, min_ps
                 raise
             except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, MemoryError) as exc:
                 reasons[type(exc).__name__] += 1
+                report['checked_failed'] += 1
                 report['failures'].append(dict(path=str(path), error=f'{type(exc).__name__}: {exc}',
                                                trace=traceback.format_exc()))
                 continue

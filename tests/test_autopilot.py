@@ -467,6 +467,21 @@ class Notification(Base):
         steps = [dict(step='photos', counts=dict(changed=212)), dict(step='videos', counts=dict(changed=1))]
         return dict(dict(mode='apply', freed_bytes=1_310_000_000, steps=steps), **kw)
 
+    def test_a_pass_that_mostly_fails_needs_the_owner_and_says_why(self):
+        tool = self.root/'failing.py'
+        report = dict(replaced=2, reclaimed_bytes=1_562_700, checked=671, checked_failed=669, stop_reason='complete',
+                      failures=[dict(path=f'/p/{i}.jpg', error=f"PreviewError: mode of '/p/{i}.jpg'") for i in range(669)])
+        tool.write_text('import sys\nfrom pathlib import Path\n'
+                        f'Path(sys.argv[sys.argv.index("--out")+1]).write_text({json.dumps(report)!r})\n')
+        with mock.patch.object(ap, 'ARCHIVE_SHRINK', tool):
+            record = ap.run(apply=True, folders=[str(self.media)], state_dir=self.state, steps=('photos',))
+        text, code = ap.mostly_failing(record['steps'])
+        self.assertEqual(text, '669 of 671 photos failed: PreviewError: mode of <path>')
+        self.assertTrue(code.startswith('mostly_failing:photos'))
+        for checked, failed in ((671, 99), (10, 10), (0, 0)):
+            self.assertEqual(ap.mostly_failing([dict(step='photos', counts=dict(checked=checked, checked_failed=failed))]),
+                             (None, None))
+
     def test_text_names_gb_photos_and_videos_and_never_calls_an_estimate_freed(self):
         self.assertEqual(ap.freed_text(self.record()), 'Freed 1.3 GB while charging: 212 photos, 1 video.')
         self.assertEqual(ap.freed_text(self.record(freed_bytes=4_200_000)),

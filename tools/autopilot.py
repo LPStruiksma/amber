@@ -41,6 +41,7 @@ Notification facts (termux-api app and termux-api-package sources, checked 2026-
     so the channel is made through the same `libexec/termux-api` helper that script calls.
 """
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -196,6 +197,10 @@ def run_step(name, roots, *, apply, state_dir, out_dir, deadline, min_battery, p
             record['report_unreadable'] = f'{type(exc).__name__}: {exc}'
     record['report'] = str(out) if report is not None else None
     record['counts'] = counts_of(report, apply) if report else {}
+    if report and isinstance(report.get('failures'), list) and report['failures']:
+        # Same error on different files is one error: leave the quoted path out.
+        errors = Counter(re.sub(r"""(['"])/.*?\1""", '<path>', str(f.get('error'))) for f in report['failures'])
+        record['top_failure'] = errors.most_common(1)[0][0]
     if report is None:
         # The tool left no report (killed, or crashed before writing it): keep what its own job status holds.
         fallback = job_status.JobStatus.read(job_status.status_dir(state_dir)/f'{STEP_JOBS[name]}.json') or {}
@@ -240,6 +245,7 @@ def counts_of(report, apply):
                 freed_bytes=int(report.get('reclaimed_bytes', 0)) if apply else 0,
                 already_done=int(report.get('already_done', 0)),
                 carried_from_earlier_dry_runs=int(report.get('already_measured', 0)),
+                checked=int(report.get('checked', 0)), checked_failed=int(report.get('checked_failed', 0)),
                 failures=len(failures) if isinstance(failures, list) else int(failures))
 
 
@@ -340,6 +346,19 @@ def freed_text(record):
     counts = {s['step']: s['counts'].get('changed', 0) for s in record['steps']}
     parts = [f"{n} {name if n != 1 else name[:-1]}" for name, n in counts.items() if n]
     return f"Freed {human_size(record['freed_bytes'])} while charging" + (f": {', '.join(parts)}." if parts else '.')
+
+
+def mostly_failing(steps):
+    """(text, code) when a step failed on more than half of 20 or more files, else (None, None).
+
+    The phone once retried the same photos for a week, 100,000 failures, while this said all was well (amber#71)."""
+    for step in steps:
+        counts = step['counts']
+        failed, checked = counts.get('checked_failed', 0), counts.get('checked', 0)
+        if checked >= 20 and failed*2 > checked:
+            why = step.get('top_failure') or 'no error text'
+            return f"{failed} of {checked} {step['step']} failed: {why}", f"mostly_failing:{step['step']}:{why}"
+    return None, None
 
 
 def failed_step_text(detail):
@@ -477,9 +496,11 @@ def cmd_run(args):
                        changed=record['changed'], bytes=record['bytes'],
                        **{f: record[f] for f in BYTE_FIELDS}, disk_delta_bytes=record['disk_delta_bytes']),
                   report_file=str(state/'autopilot'/LAST_RUN))
-    failed = stop == 'step_failed'
-    notify(state, freed=freed_text(record), need=failed_step_text(record['stop_detail']) if failed else None,
-           need_code=f"step_failed:{record['stop_detail'].get('step')}" if failed else None, enabled=not args.no_notify,
+    if stop == 'step_failed':
+        need, code = failed_step_text(record['stop_detail']), f"step_failed:{record['stop_detail'].get('step')}"
+    else:
+        need, code = mostly_failing(record['steps'])
+    notify(state, freed=freed_text(record), need=need, need_code=code, enabled=not args.no_notify,
            worked=bool(record['steps']))
     print(summary_line(record, apply=args.apply) + f"; full record: {state/'autopilot'/LAST_RUN}")
     return 0
@@ -602,7 +623,7 @@ def cmd_status(args):
         bytes_estimated=last.get('estimated_bytes'), bytes_estimated_new=last.get('estimated_new_bytes'),
         bytes_estimated_carried=last.get('estimated_carried_bytes'), disk_delta_bytes=last.get('disk_delta_bytes'),
         stage_stops=last.get('stage_stops'), stop_reason=last.get('stop_reason'), stop_detail=last.get('stop_detail'),
-        steps=[dict(step=s['step'], returncode=s.get('returncode'), counts=s.get('counts')) for s in last.get('steps', [])])
+        steps=[dict(step=s['step'], returncode=s.get('returncode'), counts=s.get('counts'), top_failure=s.get('top_failure')) for s in last.get('steps', [])])
     out['notification'] = dict(config=job_status.JobStatus.read(state/'autopilot'/NOTIFY_CONFIG),
                                last=job_status.JobStatus.read(state/'autopilot'/NOTIFY_STATE))
     out['job_status'] = job_status.JobStatus.read(job_status.status_dir(state)/f'{JOB_NAME}.json')
