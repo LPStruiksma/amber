@@ -386,6 +386,60 @@ class AndroidStorageTests(Base):
         self.assertIn('Traceback', row['trace'])
 
 
+class FixedModeTests(Base):
+    """amber#71: Android accepts a chmod and ignores it, so a 0770 photo can never get a 0770 copy."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root/'archive'
+        self.folder.mkdir()
+        self.photo = self.folder/'a.jpg'
+        self.photo.write_bytes(jpeg(1))
+        os.chmod(self.photo, 0o770)
+        os.utime(self.photo, ns=(1700000000000000000, 1700000001000000000))
+
+    def resave(self):
+        return s.run_resave([self.folder], apply=True, state_dir=self.state, home=self.home)
+
+    def test_a_mode_the_file_system_keeps_to_itself_does_not_stop_the_swap(self):
+        size = self.photo.stat().st_size
+        for refusal in (None, PermissionError(1, 'Operation not permitted')):
+            self.photo.write_bytes(jpeg(1))
+            os.chmod(self.photo, 0o770)
+            os.utime(self.photo, ns=(1700000000000000000, 1700000001000000000))
+            with mock.patch.object(s.pb.os, 'chmod', side_effect=refusal):
+                report = self.resave()
+            self.assertEqual((report['replaced'], report['failures'], report['checked_failed']), (1, [], 0))
+            self.assertLess(self.photo.stat().st_size, size)
+            self.assertEqual(self.photo.stat().st_mtime_ns, 1700000001000000000)
+        self.assertEqual(self.resave()['already_done'], 1)
+
+    def test_a_working_chmod_still_keeps_the_mode(self):
+        self.assertEqual(self.resave()['replaced'], 1)
+        self.assertEqual(self.photo.stat().st_mode & 0o777, 0o770)
+
+    def test_another_mode_or_time_is_refused_with_both_values(self):
+        raw, chmod, utime = self.photo.read_bytes(), os.chmod, os.utime
+        with mock.patch.object(s.pb.os, 'chmod', side_effect=lambda p, mode: chmod(p, 0o640 if mode == 0o770 else mode)):
+            report = self.resave()
+        self.assertRegex(report['failures'][0]['error'], r'attributes_not_preserved mode=0o770->0o640 created=0o6\d\d')
+        with mock.patch.object(s.pb.os, 'utime', side_effect=lambda p, ns: utime(p, ns=(ns[0], ns[1] + 10**9))):
+            report = self.resave()
+        self.assertIn('mtime_ns=1700000001000000000->1700000002000000000', report['failures'][0]['error'])
+        self.assertEqual(report['checked_failed'], 1)
+        self.assertEqual(self.photo.read_bytes(), raw)
+        self.assertEqual([p.name for p in self.folder.iterdir()], ['a.jpg'])
+
+    def test_a_name_as_long_as_the_file_system_allows(self):
+        for name in ('x'*251 + '.jpg', '\u00e9'*125 + '.jpg'):
+            self.photo = self.photo.rename(self.folder/name)
+            self.photo.write_bytes(jpeg(2))
+            candidate = s.pb.candidate_path(self.photo)
+            self.assertLessEqual(len(os.fsencode(candidate.name)), 255)
+            self.assertTrue(candidate.name.endswith('.jpg'))
+            self.assertEqual(self.resave()['replaced'], 1)
+
+
 class DupesTests(Base):
     def setUp(self):
         super().setUp()

@@ -125,6 +125,38 @@ def _binding_once(path):
     return dict(stat=fields(after), sha256=hashlib.sha256(data).hexdigest())
 
 
+def candidate_path(path):
+    """A temporary name next to the photo. A long photo name loses its start, so the whole fits in 255 bytes."""
+    prefix = f'{CANDIDATE_PREFIX}{os.getpid()}-{time.monotonic_ns()}-'
+    name = os.fsencode(path.name)[-(255 - len(prefix)):].decode('utf8', 'ignore')
+    return path.with_name(prefix + name)
+
+
+def keep_attributes(candidate, old, atime):
+    """Give the candidate the original's mode and times; return its binding, or refuse with the exact values.
+
+    Android shared storage decides the mode itself: it accepts a chmod and ignores it on purpose
+    ("chmod/chown should NEVER be implemented", MediaProvider jni/FuseDaemon.cpp), and every new file
+    gets 0660. A photo that another route stored as 0770 can then never get an equal copy (phone
+    2026-12-27: 669 of 671 photos). So a mode that the file system left as it was is accepted, a mode
+    changed to anything else is not. The modification time must always be exact."""
+    want, given = old['stat'][3], stat.S_IMODE(candidate.lstat().st_mode)
+    refused = ''
+    if given != want:
+        try:
+            os.chmod(candidate, want)
+        except PermissionError as exc:  # the other way for a file system to keep its own mode
+            refused = f' chmod={exc.strerror}'
+    os.utime(candidate, ns=(atime, old['stat'][4]))
+    sync_file(candidate)
+    new = binding(candidate)
+    mode, mtime = new['stat'][3:5]
+    codec.require(mtime == old['stat'][4], f"attributes_not_preserved mtime_ns={old['stat'][4]}->{mtime}")
+    codec.require(mode == want or (mode == given and mode & 0o600 == 0o600),
+                  f'attributes_not_preserved mode={want:#o}->{mode:#o} created={given:#o}{refused}')
+    return new
+
+
 def relocated(current, candidate):
     # A rename keeps content, size, mode and mtime; the inode and ctime may change.
     return (current['sha256'] == candidate['sha256'] and
@@ -692,7 +724,7 @@ def measure(archive, path, kind, ai_dirs, min_mb):
 def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
     old = binding(path)
     atime = path.lstat().st_atime_ns
-    candidate = path.with_name(f'{CANDIDATE_PREFIX}{os.getpid()}-{time.monotonic_ns()}-{path.name}')
+    candidate = candidate_path(path)
     row = journal.write(dict(path=str(path), state='preparing', candidate=str(candidate), old=old,
                              atime_ns=atime, kind=kind[0] + ('/ai' if kind[1] else ''), history=label))
     if interrupt == 'after_preparing':
@@ -732,13 +764,7 @@ def process(archive, journal, path, kind, label, ai_dirs, *, interrupt=None):
                            baseline_refusal=baseline_refusal, **detail))
         return result['reason'], 0
     try:
-        # Android shared storage refuses chmod but gives every file the same mode.
-        if stat.S_IMODE(candidate.lstat().st_mode) != old['stat'][3]:
-            os.chmod(candidate, old['stat'][3])
-        os.utime(candidate, ns=(atime, old['stat'][4]))
-        sync_file(candidate)
-        new = binding(candidate)
-        codec.require(new['stat'][3:5] == old['stat'][3:5], 'attributes_not_preserved')
+        new = keep_attributes(candidate, old, atime)
     except BaseException as exc:
         os.unlink(candidate)
         journal.write(dict(path=str(path), state='reset', reason='candidate_setup_failed',
